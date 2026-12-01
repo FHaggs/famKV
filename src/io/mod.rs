@@ -40,5 +40,9 @@ pub trait Io {
     /// Consumes the handle when the operation is done; hands it back otherwise.
     fn try_take(&mut self, h: CompletionHandle) -> Result<Output, CompletionHandle>;
     /// Submits queued operations and reaps completions.
-    fn step(&mut self);
+    ///
+    /// An operation that failed is not an error here: its result reaches the
+    /// owner through [`Io::try_take`]. `Err` means the backend itself is
+    /// unusable, and the caller should stop.
+    fn step(&mut self) -> io::Result<()>;
 }

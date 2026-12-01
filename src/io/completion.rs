@@ -1,4 +1,5 @@
 use super::{Buf, FileId};
+use std::io;
 
 /// Fixed set of completion slots, allocated once at startup. Its capacity is
 /// the limit on operations in flight.
@@ -28,12 +29,31 @@ pub enum Op {
     Fsync { fd: FileId },
 }
 
+impl Op {
+    /// The buffer an op carries, if any. `Fsync` has none.
+    pub fn into_buf(self) -> Option<Buf> {
+        todo!()
+    }
+}
+
+
 /// What the owner gets back from a finished operation.
 #[derive(Debug)]
 pub struct Output {
     pub op: Op,
     /// Raw result from the kernel: bytes transferred, or `-errno`.
     pub result: i32,
+}
+
+impl Output {
+    /// Bytes transferred, or the OS error the kernel reported.
+    pub fn result(&self) -> io::Result<usize> {
+        if self.result < 0 {
+            Err(io::Error::from_raw_os_error(-self.result))
+        } else {
+            Ok(self.result as usize)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -181,5 +201,16 @@ mod tests {
         let completed = arena.try_take(handle1).unwrap();
         assert!(completed.result == 1);
 
+    }
+
+    #[test]
+    fn output_result_decodes_errno() {
+        let op = || Op::Fsync { fd: FileId(42) };
+        let ok = Output { op: op(), result: 4096 };
+        assert_eq!(ok.result().unwrap(), 4096);
+
+        const EIO: i32 = 5;
+        let failed = Output { op: op(), result: -EIO };
+        assert_eq!(failed.result().unwrap_err().raw_os_error(), Some(EIO));
     }
 }
