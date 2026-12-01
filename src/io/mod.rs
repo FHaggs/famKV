@@ -1,19 +1,31 @@
 pub mod buf;
 pub mod completion;
+pub mod uring;
 use std::io;
+use std::os::fd::RawFd;
 pub use buf::{Buf, BufferPool};
 pub use completion::{CompletionHandle, Op, Output};
 pub(crate) use completion::CompletionArena;
 
-/// Identifies an open file. An index into the file table owned by the `Io`
-/// implementation, not a raw fd, so a simulated backend can hand them out too.
+/// Identifies an open file.
+///
+/// Comes from [`Io::open`] and stays valid until [`Io::close`]. Code outside
+/// the `io` module cannot build one, so every file goes through the `Io`
+/// implementation. Nothing closes the file on drop.
 ///
 /// `Copy` on purpose: several operations may target the same file at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileId(pub u32);
+pub struct FileId(RawFd);
 
 pub trait Io {
-    fn open(&mut self, path: &str) -> io::Result<FileId>;
+    /// Opens an existing file. It stays open until [`Io::close`].
+    fn open(&self, path: &str) -> io::Result<FileId>;
+    /// Closes a file. Every copy of `fd` is invalid afterwards.
+    ///
+    /// The caller must not close a file that still has operations in flight:
+    /// take or abandon them and wait for their completions first. The types do
+    /// not check this.
+    fn close(&self, fd: FileId) -> io::Result<()>;
 
     /// `None` when the pool is empty: backpressure.
     fn acquire(&mut self) -> Option<Buf>;

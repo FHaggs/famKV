@@ -149,10 +149,9 @@ impl CompletionArena {
 }
 
 
+#[cfg(test)]
 mod tests {
-    use std::fs::File;
-
-use super::*;
+    use super::*;
 
     #[test]
     fn alloc_and_complete() {
