@@ -5,3 +5,6 @@ edition = "2024"
 
 [dependencies]
 io-uring = "0.7.16"
+
+[lints.clippy]
+unwrap_used = "deny"
