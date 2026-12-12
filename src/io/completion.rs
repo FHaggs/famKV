@@ -22,8 +22,10 @@ pub struct CompletionHandle {
 
 /// What the kernel was asked to do. Holds everything that must stay alive
 /// until the completion arrives.
+///
+/// Internal to the IO layer: owners only see [`Output`].
 #[derive(Debug)]
-pub enum Op {
+pub(crate) enum Op {
     Read { fd: FileId, offset: u64, buf: Buf },
     Write { fd: FileId, offset: u64, buf: Buf },
     Fsync { fd: FileId },
@@ -31,18 +33,23 @@ pub enum Op {
 
 impl Op {
     /// The buffer an op carries, if any. `Fsync` has none.
-    pub fn into_buf(self) -> Option<Buf> {
-        todo!()
+    pub(crate) fn into_buf(self) -> Option<Buf> {
+        match self {
+            Op::Read { buf, .. } => Some(buf),
+            Op::Write { buf, .. } => Some(buf),
+            Op::Fsync { .. } => None,
+        }
     }
 }
-
 
 /// What the owner gets back from a finished operation.
 #[derive(Debug)]
 pub struct Output {
-    pub op: Op,
+    /// The buffer handed in with the read or write. `None` for fsync.
+    pub buf: Option<Buf>,
     /// Raw result from the kernel: bytes transferred, or `-errno`.
-    pub result: i32,
+    /// Read it through [`Output::result`].
+    result: i32,
 }
 
 impl Output {
@@ -135,7 +142,10 @@ impl CompletionArena {
         ) {
             Slot::Done { op, result } => {
                 self.free_head = Some(handle.idx);
-                Ok(Output { op, result })
+                Ok(Output {
+                    buf: op.into_buf(),
+                    result,
+                })
             }
             pending @ Slot::Pending(_) => {
                 *slot = pending;
@@ -151,7 +161,12 @@ impl CompletionArena {
     pub(crate) fn abandon(&mut self, handle: CompletionHandle) -> Option<Op> {
         let slot = &mut self.slots[handle.idx as usize];
 
-        match std::mem::replace(slot, Slot::Free { next: self.free_head }) {
+        match std::mem::replace(
+            slot,
+            Slot::Free {
+                next: self.free_head,
+            },
+        ) {
             Slot::Pending(op) => {
                 *slot = Slot::Abandoned(op);
                 None
@@ -168,7 +183,6 @@ impl CompletionArena {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,18 +195,15 @@ mod tests {
         assert!(arena.alloc(Op::Fsync { fd: FileId(43) }).is_err());
         assert!(arena.complete(handle.idx, 0).is_none());
         let output = arena.try_take(handle).unwrap();
-        match output.op {
-            Op::Fsync { fd } => assert_eq!(fd, FileId(42)),
-            _ => panic!("unexpected op"),
-        }
-        assert_eq!(output.result, 0);
+        assert!(output.buf.is_none(), "fsync carries no buffer");
+        assert_eq!(output.result().unwrap(), 0);
     }
     #[test]
     fn try_take_lifetime() {
         let mut arena = CompletionArena::new(2);
         let op1 = Op::Fsync { fd: FileId(42) };
         let handle1 = arena.alloc(op1).unwrap();
-        
+
         let handle1 = match arena.try_take(handle1) {
             Ok(_) => panic!("It should fail to get uncompleted result"),
             Err(handle) => handle,
@@ -200,17 +211,21 @@ mod tests {
         arena.complete(handle1.idx, 1);
         let completed = arena.try_take(handle1).unwrap();
         assert!(completed.result == 1);
-
     }
 
     #[test]
     fn output_result_decodes_errno() {
-        let op = || Op::Fsync { fd: FileId(42) };
-        let ok = Output { op: op(), result: 4096 };
+        let ok = Output {
+            buf: None,
+            result: 4096,
+        };
         assert_eq!(ok.result().unwrap(), 4096);
 
         const EIO: i32 = 5;
-        let failed = Output { op: op(), result: -EIO };
+        let failed = Output {
+            buf: None,
+            result: -EIO,
+        };
         assert_eq!(failed.result().unwrap_err().raw_os_error(), Some(EIO));
     }
 }

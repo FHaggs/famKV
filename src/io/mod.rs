@@ -4,8 +4,8 @@ pub mod uring;
 use std::io;
 use std::os::fd::RawFd;
 pub use buf::{Buf, BufferPool};
-pub use completion::{CompletionHandle, Op, Output};
-pub(crate) use completion::CompletionArena;
+pub use completion::{CompletionHandle, Output};
+pub(crate) use completion::{CompletionArena, Op};
 
 /// Identifies an open file.
 ///
@@ -45,4 +45,5 @@ pub trait Io {
     /// owner through [`Io::try_take`]. `Err` means the backend itself is
     /// unusable, and the caller should stop.
     fn step(&mut self) -> io::Result<()>;
+    fn abandon(&mut self, h: CompletionHandle);
 }
