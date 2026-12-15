@@ -51,7 +51,7 @@ impl IoUringEngine {
     fn submit(&mut self, mut op: Op) -> Result<super::CompletionHandle, Op> {
         let entry = prepare(&mut op);
         let handle = self.arena.alloc(op)?;
-        let entry = entry.user_data(handle.idx as u64);
+        let entry = entry.user_data(handle.idx() as u64);
         unsafe { self.ring.submission().push(&entry).expect("SQ is at least as large as the arena") };
         Ok(handle)
     }

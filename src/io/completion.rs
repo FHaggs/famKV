@@ -17,9 +17,14 @@ pub(crate) struct CompletionArena {
 #[derive(Debug)]
 #[must_use]
 pub struct CompletionHandle {
-    pub idx: u32,
+    idx: u32,
 }
 
+impl CompletionHandle {
+    pub(crate) fn idx(&self) -> u32 {
+        self.idx
+    }
+}
 /// What the kernel was asked to do. Holds everything that must stay alive
 /// until the completion arrives.
 ///
