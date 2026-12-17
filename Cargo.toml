@@ -10,4 +10,4 @@ io-uring = "0.7.16"
 unwrap_used = "deny"
 
 [dev-dependencies]
-hegeltest = "0.54.7"
+hegeltest = "=0.54.7"  # beta: breaking changes possible, so pin exactly
