@@ -41,3 +41,33 @@ impl BufferPool {
 
     pub fn release(&mut self, buf: Buf) { self.free.push(buf); }
 }
+
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_alignment() {
+        let mut pool = BufferPool::new(1);
+        let buf = pool.acquire().expect("Should have a buffer");
+        assert_eq!(buf.as_ptr() as usize % BLOCK_SIZE, 0);
+    }
+    #[test]
+    fn test_exact_limit() {
+        let mut pool = BufferPool::new(32);
+        let buffers = (0..32).map(|_| pool.acquire().expect("Should have enough buffers")).collect::<Vec<_>>();
+        let none_buf = pool.acquire();
+        assert!(none_buf.is_none(), "Should not have any more buffers");
+        for buf in buffers {
+            pool.release(buf);
+        }
+        let _ = pool.acquire().expect("Should have a buffer again");
+    }
+    #[test]
+    fn test_distinct_blocks() {
+        let mut pool = BufferPool::new(2);
+        let buf1 = pool.acquire().expect("Should have a buffer");
+        let buf2 = pool.acquire().expect("Should have a second buffer");
+        assert_ne!(buf1.as_ptr(), buf2.as_ptr(), "Buffers should be distinct");
+    }
+        
+}
