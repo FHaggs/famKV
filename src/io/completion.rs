@@ -226,6 +226,17 @@ mod tests {
     }
 
     #[test]
+    fn into_buf_returns_the_buffer_of_reads_and_writes() {
+        let mut pool = crate::io::BufferPool::new(2);
+        let fd = FileId(1);
+        let buf = pool.acquire().unwrap();
+        assert!(Op::Read { fd, offset: 0, buf }.into_buf().is_some());
+        let buf = pool.acquire().unwrap();
+        assert!(Op::Write { fd, offset: 0, buf }.into_buf().is_some());
+        assert!(Op::Fsync { fd }.into_buf().is_none());
+    }
+
+    #[test]
     fn output_result_decodes_errno() {
         let ok = Output {
             buf: None,
@@ -240,225 +251,6 @@ mod tests {
         };
         assert_eq!(failed.result().unwrap_err().raw_os_error(), Some(EIO));
     }
-}
-
-/// Model-based test of the arena. The test plays both the owner and the
-/// kernel: it decides when completions arrive, so every interleaving of
-/// alloc / complete / try_take / abandon is reachable.
-#[cfg(test)]
-mod state_machine {
-    use super::*;
-    use hegel::TestCase;
-    use hegel::generators as gs;
-    use hegel::stateful::{self, Pool};
-    use std::collections::{HashMap, HashSet};
-
-    /// What the model expects an occupied slot to be.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Expect {
-        Pending,
-        Done { result: i32 },
-        Abandoned,
-    }
-
-    /// The arena test only submits fsync ops; the fd doubles as a unique op id.
-    fn op_id(op: &Op) -> i32 {
-        match op {
-            Op::Fsync { fd } => fd.0,
-            other => unreachable!("arena test only submits fsync ops: {other:?}"),
-        }
-    }
-
-    struct ArenaMachine {
-        arena: CompletionArena,
-        cap: u32,
-        next_id: i32,
-        /// Mirror of every occupied slot: idx -> (op id, expected state).
-        /// A slot missing here must be `Free` in the arena.
-        model: HashMap<u32, (i32, Expect)>,
-        /// Handles the test (as owner) holds.
-        handles: Pool<(CompletionHandle, i32)>,
-        /// Completions the kernel still owes: (slot idx, op id).
-        kernel: Pool<(u32, i32)>,
-        /// Ops that already left the arena. Each may leave exactly once.
-        returned: HashSet<i32>,
-    }
-
-    impl ArenaMachine {
-        fn expect(&self, idx: u32) -> (i32, Expect) {
-            *self
-                .model
-                .get(&idx)
-                .unwrap_or_else(|| panic!("slot {idx} is free in the model"))
-        }
-
-        /// An op left the arena. The model must agree on which op and on the
-        /// state it left from, and it must be the first time it leaves.
-        fn give_back(&mut self, idx: u32, op: Op, from: Expect) {
-            let (id, state) = self.expect(idx);
-            assert_eq!(state, from, "slot {idx} released from the wrong state");
-            assert_eq!(op_id(&op), id, "slot {idx} returned another op");
-            assert!(self.returned.insert(id), "op {id} returned twice");
-            self.model.remove(&idx);
-        }
-
-        /// Kernel side: deliver one owed completion.
-        fn deliver(&mut self, idx: u32, result: i32) {
-            match self.arena.complete(idx, result) {
-                None => {
-                    assert_eq!(self.expect(idx).1, Expect::Pending);
-                    if let Some(entry) = self.model.get_mut(&idx) {
-                        entry.1 = Expect::Done { result };
-                    }
-                }
-                // The owner left earlier; the buffer is only free now.
-                Some(op) => self.give_back(idx, op, Expect::Abandoned),
-            }
-        }
-
-        /// Owner side: give up on one handle.
-        fn give_up(&mut self, h: CompletionHandle) {
-            let idx = h.idx();
-            match self.arena.abandon(h) {
-                // Still in flight: the slot must stay occupied until the CQE.
-                None => {
-                    assert_eq!(self.expect(idx).1, Expect::Pending);
-                    if let Some(entry) = self.model.get_mut(&idx) {
-                        entry.1 = Expect::Abandoned;
-                    }
-                }
-                Some(op) => {
-                    let (_, state) = self.expect(idx);
-                    assert!(matches!(state, Expect::Done { .. }), "abandon freed slot {idx} in state {state:?}");
-                    self.give_back(idx, op, state);
-                }
-            }
-        }
-    }
-
-    #[hegel::state_machine]
-    impl ArenaMachine {
-        #[rule(weight = 2.0)]
-        fn alloc(&mut self, _: TestCase) {
-            let id = self.next_id;
-            self.next_id += 1;
-            match self.arena.alloc(Op::Fsync { fd: FileId(id) }) {
-                Ok(h) => {
-                    assert!(self.model.len() < self.cap as usize, "alloc succeeded on a full arena");
-                    let idx = h.idx();
-                    let prev = self.model.insert(idx, (id, Expect::Pending));
-                    assert!(prev.is_none(), "alloc reused occupied slot {idx}: {prev:?}");
-                    self.kernel.add((idx, id));
-                    self.handles.add((h, id));
-                }
-                Err(op) => {
-                    assert_eq!(self.model.len(), self.cap as usize, "alloc refused with free slots");
-                    assert_eq!(op_id(&op), id, "refusal must hand back the caller's op");
-                }
-            }
-        }
-
-        #[rule]
-        fn complete(&mut self, tc: TestCase) {
-            // Kernel results are a byte count or -errno, errno <= 4095.
-            let result = tc.draw(gs::integers::<i32>().min_value(-4095));
-            let (idx, _) = tc.draw(self.kernel.values_consumed());
-            self.deliver(idx, result);
-        }
-
-        #[rule]
-        fn try_take(&mut self, tc: TestCase) {
-            let (h, id) = tc.draw(self.handles.values_consumed());
-            let idx = h.idx();
-            match self.arena.try_take(h) {
-                Ok(out) => {
-                    let Expect::Done { result } = self.expect(idx).1 else {
-                        panic!("try_take succeeded on slot {idx} before its completion");
-                    };
-                    assert_eq!(out.result, result, "raw result must pass through unchanged");
-                    assert!(out.buf.is_none(), "fsync carries no buffer");
-                    assert!(self.returned.insert(id), "op {id} returned twice");
-                    self.model.remove(&idx);
-                }
-                Err(h) => {
-                    assert_eq!(self.expect(idx).1, Expect::Pending, "try_take refused a finished op");
-                    assert_eq!(h.idx(), idx, "not-ready must hand back the same handle");
-                    self.handles.add((h, id));
-                }
-            }
-        }
-
-        #[rule]
-        fn abandon(&mut self, tc: TestCase) {
-            let (h, _) = tc.draw(self.handles.values_consumed());
-            self.give_up(h);
-        }
-
-        /// Quiesce: deliver every owed completion and abandon every handle.
-        /// Afterwards nothing may still be occupied.
-        #[rule(weight = 0.2)]
-        fn drain(&mut self, tc: TestCase) {
-            while !self.kernel.is_empty() {
-                let (idx, _) = tc.draw(self.kernel.values_consumed());
-                self.deliver(idx, 0);
-            }
-            while !self.handles.is_empty() {
-                let (h, _) = tc.draw(self.handles.values_consumed());
-                self.give_up(h);
-            }
-            assert!(self.model.is_empty(), "slots leaked after drain: {:?}", self.model);
-        }
-
-        /// The arena agrees with the model on every slot, and the free list
-        /// is exactly the set of free slots.
-        #[invariant(always_run)]
-        fn arena_matches_model(&self, _: TestCase) {
-            let mut on_free_list = HashSet::new();
-            let mut cursor = self.arena.free_head;
-            while let Some(idx) = cursor {
-                assert!(on_free_list.insert(idx), "free list has a cycle at slot {idx}");
-                let Slot::Free { next } = self.arena.slots[idx as usize] else {
-                    panic!("free list reaches slot {idx} that is in use: {:?}", self.arena.slots[idx as usize]);
-                };
-                cursor = next;
-            }
-
-            assert_eq!(self.arena.slots.len(), self.cap as usize);
-            for (idx, slot) in self.arena.slots.iter().enumerate() {
-                let idx = idx as u32;
-                match (slot, self.model.get(&idx)) {
-                    (Slot::Free { .. }, None) => {
-                        assert!(on_free_list.contains(&idx), "free slot {idx} is not on the free list");
-                    }
-                    (Slot::Pending(op), Some(&(id, Expect::Pending)))
-                    | (Slot::Abandoned(op), Some(&(id, Expect::Abandoned))) => {
-                        assert_eq!(op_id(op), id, "slot {idx} holds another op");
-                    }
-                    (Slot::Done { op, result }, Some(&(id, Expect::Done { result: want }))) => {
-                        assert_eq!(op_id(op), id, "slot {idx} holds another op");
-                        assert_eq!(*result, want, "slot {idx} result changed");
-                    }
-                    (slot, want) => panic!("slot {idx} is {slot:?}, model expects {want:?}"),
-                }
-            }
-        }
-    }
-
-    #[hegel::test(test_cases = 2000)]
-    fn arena_state_machine(tc: TestCase) {
-        // Small capacities so the runner hits full and empty often.
-        let cap = tc.draw(gs::integers::<u32>().min_value(1).max_value(8));
-        let m = ArenaMachine {
-            arena: CompletionArena::new(cap),
-            cap,
-            next_id: 0,
-            model: HashMap::new(),
-            handles: stateful::pool(&tc),
-            kernel: stateful::pool(&tc),
-            returned: HashSet::new(),
-        };
-        stateful::machine(m).steps(100).run(tc);
-    }
 
     #[test]
     #[should_panic(expected = "not in flight")]
@@ -471,8 +263,175 @@ mod state_machine {
     #[should_panic(expected = "not in flight")]
     fn completing_twice_is_a_bug() {
         let mut arena = CompletionArena::new(1);
-        let h = arena.alloc(Op::Fsync { fd: FileId(1) }).expect("arena has a free slot");
+        let h = arena
+            .alloc(Op::Fsync { fd: FileId(1) })
+            .expect("arena has a free slot");
         arena.complete(h.idx(), 0);
         arena.complete(h.idx(), 0);
+    }
+}
+
+/// Model-based test of the arena, through its API only. The test plays both
+/// the owner and the kernel: it decides when completions arrive, so every
+/// interleaving of alloc / complete / try_take / abandon is reachable.
+#[cfg(test)]
+mod state_machine {
+    use super::*;
+    use crate::io::BufferPool;
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    use hegel::stateful::{self, Pool};
+    use std::collections::{HashMap, HashSet};
+
+    /// A write whose buffer is stamped with the op's id.
+    fn create_op(id: i32, mut buf: Buf) -> Op {
+        buf[..4].copy_from_slice(&id.to_le_bytes());
+        Op::Write {
+            fd: FileId(id),
+            offset: 0,
+            buf,
+        }
+    }
+
+    struct ArenaModel {
+        arena: CompletionArena,
+        buffers: BufferPool,
+        capacity: u32,
+        used_slots: u32,
+        next_id: i32,
+        /// Completions the kernel still owes.
+        in_flight: Pool<(u32, i32)>,
+        /// Handles the owner still holds.
+        handles: Pool<(CompletionHandle, i32)>,
+        /// Op ids abandoned before their completion.
+        abandoned: HashSet<i32>,
+        /// Op id -> kernel result, completed and not yet collected.
+        results: HashMap<i32, i32>,
+    }
+
+    impl ArenaModel {
+        /// Checks that op `id` came back with its own buffer, then returns
+        /// the buffer to the pool.
+        fn reclaim(&mut self, id: i32, buf: Option<Buf>) {
+            let buf = buf.expect("the arena lost the buffer");
+            assert_eq!(buf[..4], id.to_le_bytes(), "got another op's buffer");
+            self.buffers.release(buf);
+        }
+    }
+
+    #[hegel::state_machine]
+    impl ArenaModel {
+        #[rule(weight = 2.0)]
+        fn alloc(&mut self, _: TestCase) {
+            let id = self.next_id;
+            self.next_id += 1;
+            let buf = self.buffers.acquire().expect("one more buffer than slots");
+            match self.arena.alloc(create_op(id, buf)) {
+                Ok(h) => {
+                    assert!(
+                        self.used_slots < self.capacity,
+                        "alloc succeeded on a full arena"
+                    );
+                    self.used_slots += 1;
+                    self.in_flight.add((h.idx(), id));
+                    self.handles.add((h, id));
+                }
+                Err(op) => {
+                    assert_eq!(
+                        self.used_slots, self.capacity,
+                        "alloc refused with free slots"
+                    );
+                    self.reclaim(id, op.into_buf());
+                }
+            }
+        }
+
+        #[rule]
+        fn complete(&mut self, tc: TestCase) {
+            // A byte count, or -errno with errno <= 4095.
+            let result = tc.draw(gs::integers::<i32>().min_value(-4095));
+            let (idx, id) = tc.draw(self.in_flight.values_consumed());
+            match self.arena.complete(idx, result) {
+                Some(op) => {
+                    assert!(
+                        self.abandoned.remove(&id),
+                        "complete released an op that still has an owner"
+                    );
+                    self.used_slots -= 1;
+                    self.reclaim(id, op.into_buf());
+                }
+                None => {
+                    assert!(
+                        !self.abandoned.contains(&id),
+                        "complete kept an abandoned op"
+                    );
+                    self.results.insert(id, result);
+                }
+            }
+        }
+
+        #[rule]
+        fn try_take(&mut self, tc: TestCase) {
+            let (h, id) = tc.draw(self.handles.values_consumed());
+            match self.arena.try_take(h) {
+                Ok(out) => {
+                    assert_eq!(
+                        Some(out.result),
+                        self.results.remove(&id),
+                        "wrong result, or taken before completion"
+                    );
+                    self.used_slots -= 1;
+                    self.reclaim(id, out.buf);
+                }
+                Err(h) => {
+                    assert!(
+                        !self.results.contains_key(&id),
+                        "try_take refused a finished op"
+                    );
+                    self.handles.add((h, id));
+                }
+            }
+        }
+
+        #[rule]
+        fn abandon(&mut self, tc: TestCase) {
+            let (h, id) = tc.draw(self.handles.values_consumed());
+            match self.arena.abandon(h) {
+                Some(op) => {
+                    assert!(
+                        self.results.remove(&id).is_some(),
+                        "op released while the kernel holds it"
+                    );
+                    self.used_slots -= 1;
+                    self.reclaim(id, op.into_buf());
+                }
+                None => {
+                    assert!(
+                        !self.results.contains_key(&id),
+                        "abandon kept a finished op"
+                    );
+                    self.abandoned.insert(id);
+                }
+            }
+        }
+    }
+
+    #[hegel::test(test_cases = 2000)]
+    fn arena_state_machine(tc: TestCase) {
+        // Small capacities so the runner hits full and empty often.
+        let capacity = tc.draw(gs::integers::<u32>().min_value(1).max_value(8));
+        let model = ArenaModel {
+            arena: CompletionArena::new(capacity),
+            // One spare, so a refused alloc can carry a buffer too.
+            buffers: BufferPool::new(capacity as usize + 1),
+            capacity,
+            used_slots: 0,
+            next_id: 0,
+            in_flight: stateful::pool(&tc),
+            handles: stateful::pool(&tc),
+            abandoned: HashSet::new(),
+            results: HashMap::new(),
+        };
+        stateful::machine(model).steps(100).run(tc);
     }
 }
