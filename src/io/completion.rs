@@ -163,13 +163,6 @@ impl CompletionArena {
         }
     }
 
-    /// Whether slot `idx` is free. Tests use it to see when the kernel has
-    /// answered an abandoned op, which is when its buffer may be reused.
-    #[cfg(test)]
-    pub(crate) fn is_free(&self, idx: u32) -> bool {
-        matches!(self.slots[idx as usize], Slot::Free { .. })
-    }
-
     pub(crate) fn abandon(&mut self, handle: CompletionHandle) -> Option<Op> {
         let slot = &mut self.slots[handle.idx as usize];
 

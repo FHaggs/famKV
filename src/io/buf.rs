@@ -40,10 +40,6 @@ impl BufferPool {
     pub fn acquire(&mut self) -> Option<Buf> { self.free.pop() }
 
     pub fn release(&mut self, buf: Buf) { self.free.push(buf); }
-
-    /// Blocks currently in the pool. Tests use it to check accounting.
-    #[cfg(test)]
-    pub(crate) fn free_len(&self) -> usize { self.free.len() }
 }
 
 mod tests {
