@@ -154,7 +154,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// Size of the test file, in blocks.
-    const FILE_BLOCKS: usize = 4;
+    const FILE_BLOCKS: usize = 8;
     /// A lost completion must fail, not hang. Time, not loop turns: an fsync
     /// on a busy disk can take hundreds of milliseconds.
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -218,40 +218,190 @@ mod tests {
         engine.release(buf);
     }
 
-    /// The engine is a file you can write to and read back.
+    enum Kind {
+        Read { want: u8 },
+        Write,
+        Fsync,
+    }
+
+    struct InFlight {
+        h: CompletionHandle,
+        kind: Kind,
+        block: Option<usize>,
+    }
+
+    /// The engine is a file you can write to and read back, with several ops
+    /// in flight. The kernel picks when each one completes, so every assertion
+    /// holds for any timing.
     struct FileModel {
         engine: IoUringEngine,
         file: File,
+        n_slots: usize,
         /// The model: the byte each block is filled with.
         blocks: [u8; FILE_BLOCKS],
+        /// Ops on one block may run in any order, so a block takes one at a time.
+        busy: [bool; FILE_BLOCKS],
+        /// Ops whose handle the test holds.
+        owned: Vec<InFlight>,
+        /// Ops abandoned since the last drain. Some may still be in flight.
+        abandoned: usize,
+    }
+
+    impl FileModel {
+        fn idle_block(&self, tc: &TestCase) -> usize {
+            let block = tc.draw(gs::integers::<usize>().max_value(FILE_BLOCKS - 1));
+            tc.assume(!self.busy[block]);
+            block
+        }
+
+        fn draw_owned(&mut self, tc: &TestCase) -> InFlight {
+            tc.assume(!self.owned.is_empty());
+            let i = tc.draw(gs::integers::<usize>().max_value(self.owned.len() - 1));
+            self.owned.swap_remove(i)
+        }
+
+        /// Every buffer outside the pool is in a slot, and there is one more
+        /// buffer than slots.
+        fn buffer(&mut self, value: u8) -> Buf {
+            let mut buf = self.engine.acquire().expect("the spare buffer");
+            buf.fill(value);
+            buf
+        }
+
+        fn accepted(&mut self, h: CompletionHandle, kind: Kind, block: Option<usize>) {
+            assert!(self.owned.len() < self.n_slots, "accepted on a full arena");
+            if let Some(block) = block {
+                self.busy[block] = true;
+            }
+            self.owned.push(InFlight { h, kind, block });
+        }
+
+        fn refused(&mut self, buf: Option<Buf>) {
+            assert!(self.owned.len() + self.abandoned >= self.n_slots, "refused with a free slot");
+            if let Some(buf) = buf {
+                self.engine.release(buf);
+            }
+        }
+
+        fn finished(&mut self, kind: Kind, block: Option<usize>, out: Output) {
+            let n = out.result().expect("op succeeds");
+            if let Some(block) = block {
+                self.busy[block] = false;
+            }
+            if let Kind::Fsync = kind {
+                assert_eq!(n, 0);
+                assert!(out.buf.is_none(), "fsync has no buffer");
+                return;
+            }
+            assert_eq!(n, BLOCK_SIZE);
+            let buf = out.buf.expect("the op hands its buffer back");
+            if let Kind::Read { want } = kind {
+                assert!(buf.iter().all(|&b| b == want), "want {want}, got {}", buf[0]);
+            }
+            self.engine.release(buf);
+        }
     }
 
     #[hegel::state_machine]
     impl FileModel {
         #[rule]
         fn write(&mut self, tc: TestCase) {
-            let block = tc.draw(gs::integers::<usize>().max_value(FILE_BLOCKS - 1));
+            let block = self.idle_block(&tc);
             let value = tc.draw(gs::integers::<u8>());
-            let h = submit_write(&mut self.engine, &self.file, block, value);
-            finish_write(&mut self.engine, h);
-            self.blocks[block] = value;
+            let buf = self.buffer(value);
+            match self.engine.write(id(&self.file), offset(block), buf) {
+                Ok(h) => {
+                    self.blocks[block] = value;
+                    self.accepted(h, Kind::Write, Some(block));
+                }
+                Err(buf) => self.refused(Some(buf)),
+            }
         }
 
         #[rule]
         fn read(&mut self, tc: TestCase) {
-            let block = tc.draw(gs::integers::<usize>().max_value(FILE_BLOCKS - 1));
+            let block = self.idle_block(&tc);
             let want = self.blocks[block];
-            let h = submit_read(&mut self.engine, &self.file, block, want);
-            finish_read(&mut self.engine, h, want);
+            let buf = self.buffer(!want); // stale bytes must not look like a correct read
+            match self.engine.read(id(&self.file), offset(block), buf) {
+                Ok(h) => self.accepted(h, Kind::Read { want }, Some(block)),
+                Err(buf) => self.refused(Some(buf)),
+            }
+        }
+
+        #[rule]
+        fn fsync(&mut self, _: TestCase) {
+            match self.engine.fsync(id(&self.file)) {
+                Some(h) => self.accepted(h, Kind::Fsync, None),
+                None => self.refused(None),
+            }
+        }
+
+        #[rule]
+        fn step(&mut self, _: TestCase) {
+            self.engine.step().expect("ring is usable");
+        }
+
+        #[rule]
+        fn try_take(&mut self, tc: TestCase) {
+            let InFlight { h, kind, block } = self.draw_owned(&tc);
+            match self.engine.try_take(h) {
+                Ok(out) => self.finished(kind, block, out),
+                Err(h) => self.owned.push(InFlight { h, kind, block }),
+            }
+        }
+
+        /// The block stays busy until the next drain: an abandoned write may
+        /// still land.
+        #[rule]
+        fn abandon(&mut self, tc: TestCase) {
+            let op = self.draw_owned(&tc);
+            self.engine.abandon(op.h);
+            self.abandoned += 1;
+        }
+
+        /// Every op finishes, then every slot and buffer is free again. Hegel
+        /// runs this at the end of each case, and now and then in between.
+        #[invariant]
+        fn drains(&mut self, _: TestCase) {
+            for InFlight { h, kind, block } in std::mem::take(&mut self.owned) {
+                let out = wait(&mut self.engine, h);
+                self.finished(kind, block, out);
+            }
+
+            // Filling the arena proves that no abandoned op is left in it.
+            let start = Instant::now();
+            let mut fsyncs = Vec::new();
+            while fsyncs.len() < self.n_slots {
+                assert!(start.elapsed() < TIMEOUT, "lost a slot");
+                self.engine.step().expect("ring is usable");
+                fsyncs.extend(self.engine.fsync(id(&self.file)));
+            }
+            for h in fsyncs {
+                assert_eq!(wait(&mut self.engine, h).result().expect("fsync succeeds"), 0);
+            }
+            self.abandoned = 0;
+            self.busy = [false; FILE_BLOCKS];
+
+            let bufs: Vec<Buf> = (0..self.n_slots + 1).map_while(|_| self.engine.acquire()).collect();
+            assert_eq!(bufs.len(), self.n_slots + 1, "lost a buffer");
+            for buf in bufs {
+                self.engine.release(buf);
+            }
         }
     }
 
     #[hegel::test]
     fn file_matches_model(tc: TestCase) {
+        let n_slots = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
         let model = FileModel {
-            engine: IoUringEngine::new(1, 1),
+            engine: IoUringEngine::new(n_slots + 1, n_slots as u32),
             file: temp_file(),
+            n_slots,
             blocks: [0; FILE_BLOCKS],
+            busy: [false; FILE_BLOCKS],
+            owned: Vec::new(),
+            abandoned: 0,
         };
         hegel::stateful::machine(model).run(tc);
     }
