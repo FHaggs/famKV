@@ -1,5 +1,6 @@
 use super::{BufferPool, CompletionArena, Io, FileId, Buf, Op};
 use io_uring::{opcode, squeue, types, cqueue};
+use std::os::fd::IntoRawFd;
 
 pub struct IoUringEngine{
     ring: io_uring::IoUring,
@@ -59,12 +60,23 @@ impl IoUringEngine {
 }
 
 impl Io for IoUringEngine {
+    /// Blocks: opening is a setup step, not part of the hot path.
     fn open(&self, path: &str) -> std::io::Result<FileId> {
-        todo!()
+        let file = std::fs::File::options().read(true).write(true).open(path)?;
+        Ok(FileId(file.into_raw_fd()))
     }
 
+    /// Blocks, like `open`. Do not retry on error: Linux frees the descriptor
+    /// even when `close` fails, so a retry could close someone else's file.
     fn close(&self, fd: FileId) -> std::io::Result<()> {
-        todo!()
+        // `libc` rather than dropping a `File`, which would hide the error.
+        // SAFETY: the fd came from `into_raw_fd` in `open`, so nothing else
+        // closes it. The caller promises not to use `fd` again.
+        if unsafe { libc::close(fd.0) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 
     fn acquire(&mut self) -> Option<Buf> {
@@ -150,6 +162,7 @@ mod tests {
     use hegel::generators as gs;
     use std::fs::File;
     use std::os::fd::AsRawFd;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
@@ -159,12 +172,17 @@ mod tests {
     /// on a busy disk can take hundreds of milliseconds.
     const TIMEOUT: Duration = Duration::from_secs(10);
 
-    /// A zeroed file with no name, so it disappears when closed. Opened with
-    /// `std` because `Io::open` is not implemented yet.
-    fn temp_file() -> File {
+    /// A path no other test uses. Nothing exists there yet.
+    fn temp_path() -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("famkv-{}-{n}", std::process::id()));
+        std::env::temp_dir().join(format!("famkv-{}-{n}", std::process::id()))
+    }
+
+    /// A zeroed file with no name, so it disappears when closed. Opened with
+    /// `std` because `Io::open` only opens files that exist.
+    fn temp_file() -> File {
+        let path = temp_path();
         let file = File::options().read(true).write(true).create_new(true).open(&path).expect("create temp file");
         std::fs::remove_file(&path).expect("unlink temp file");
         file.set_len((FILE_BLOCKS * BLOCK_SIZE) as u64).expect("size temp file");
@@ -501,5 +519,63 @@ mod tests {
         let file = temp_file();
         let h = engine.fsync(id(&file)).expect("the slot is free again");
         assert_eq!(wait(&mut engine, h).result().expect("fsync succeeds"), 0);
+    }
+
+    /// `open` gives a file that ops can read and write, with its contents kept.
+    #[test]
+    fn opened_file_is_readable_and_writable() {
+        let path = temp_path();
+        std::fs::write(&path, [7; BLOCK_SIZE]).expect("create temp file");
+        let mut engine = IoUringEngine::new(1, 1);
+        let fd = engine.open(path.to_str().expect("utf-8 path")).expect("the file exists");
+
+        let mut buf = engine.acquire().expect("a free buffer");
+        buf.fill(0);
+        let h = engine.read(fd, 0, buf).expect("a free slot");
+        finish_read(&mut engine, h, 7);
+
+        let mut buf = engine.acquire().expect("a free buffer");
+        buf.fill(8);
+        let h = engine.write(fd, 0, buf).expect("a free slot");
+        finish_write(&mut engine, h);
+        engine.close(fd).expect("close succeeds");
+
+        let contents = std::fs::read(&path).expect("read temp file");
+        std::fs::remove_file(&path).expect("remove temp file");
+        assert_eq!(contents, [8; BLOCK_SIZE]);
+    }
+
+    /// `open` does not create files.
+    #[test]
+    fn opening_a_missing_file_fails() {
+        let path = temp_path();
+        let engine = IoUringEngine::new(1, 1);
+        let err = engine.open(path.to_str().expect("utf-8 path")).expect_err("no such file");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!path.exists(), "open created the file");
+    }
+
+    /// Closing releases the file. A lock shows it: the kernel drops the lock
+    /// when the file closes. Using the old fd would be racy, since another
+    /// test may have been given the same number.
+    #[test]
+    fn close_releases_the_file() {
+        let path = temp_path();
+        let other = File::options().read(true).write(true).create_new(true).open(&path).expect("create temp file");
+        let engine = IoUringEngine::new(1, 1);
+        let fd = engine.open(path.to_str().expect("utf-8 path")).expect("the file exists");
+        std::fs::remove_file(&path).expect("unlink temp file");
+
+        // SAFETY: plain syscall on an open fd.
+        assert_eq!(unsafe { libc::flock(fd.0, libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        other.try_lock().expect_err("the engine's file holds the lock");
+        engine.close(fd).expect("close succeeds");
+        other.try_lock().expect("close released the lock");
+    }
+
+    #[test]
+    fn close_reports_errors() {
+        let err = IoUringEngine::new(1, 1).close(FileId(-1)).expect_err("bad fd must fail");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
     }
 }
