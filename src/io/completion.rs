@@ -219,6 +219,17 @@ mod tests {
     }
 
     #[test]
+    fn into_buf_returns_the_buffer_of_reads_and_writes() {
+        let mut pool = crate::io::BufferPool::new(2);
+        let fd = FileId(1);
+        let buf = pool.acquire().unwrap();
+        assert!(Op::Read { fd, offset: 0, buf }.into_buf().is_some());
+        let buf = pool.acquire().unwrap();
+        assert!(Op::Write { fd, offset: 0, buf }.into_buf().is_some());
+        assert!(Op::Fsync { fd }.into_buf().is_none());
+    }
+
+    #[test]
     fn output_result_decodes_errno() {
         let ok = Output {
             buf: None,
@@ -232,5 +243,188 @@ mod tests {
             result: -EIO,
         };
         assert_eq!(failed.result().unwrap_err().raw_os_error(), Some(EIO));
+    }
+
+    #[test]
+    #[should_panic(expected = "not in flight")]
+    fn completing_a_free_slot_is_a_bug() {
+        let mut arena = CompletionArena::new(1);
+        arena.complete(0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "not in flight")]
+    fn completing_twice_is_a_bug() {
+        let mut arena = CompletionArena::new(1);
+        let h = arena
+            .alloc(Op::Fsync { fd: FileId(1) })
+            .expect("arena has a free slot");
+        arena.complete(h.idx(), 0);
+        arena.complete(h.idx(), 0);
+    }
+}
+
+/// Model-based test of the arena, through its API only. The test plays both
+/// the owner and the kernel: it decides when completions arrive, so every
+/// interleaving of alloc / complete / try_take / abandon is reachable.
+#[cfg(test)]
+mod state_machine {
+    use super::*;
+    use crate::io::BufferPool;
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    use hegel::stateful::{self, Pool};
+    use std::collections::{HashMap, HashSet};
+
+    /// A write whose buffer is stamped with the op's id.
+    fn create_op(id: i32, mut buf: Buf) -> Op {
+        buf[..4].copy_from_slice(&id.to_le_bytes());
+        Op::Write {
+            fd: FileId(id),
+            offset: 0,
+            buf,
+        }
+    }
+
+    struct ArenaModel {
+        arena: CompletionArena,
+        buffers: BufferPool,
+        capacity: u32,
+        used_slots: u32,
+        next_id: i32,
+        /// Completions the kernel still owes.
+        in_flight: Pool<(u32, i32)>,
+        /// Handles the owner still holds.
+        handles: Pool<(CompletionHandle, i32)>,
+        /// Op ids abandoned before their completion.
+        abandoned: HashSet<i32>,
+        /// Op id -> kernel result, completed and not yet collected.
+        results: HashMap<i32, i32>,
+    }
+
+    impl ArenaModel {
+        /// Checks that op `id` came back with its own buffer, then returns
+        /// the buffer to the pool.
+        fn reclaim(&mut self, id: i32, buf: Option<Buf>) {
+            let buf = buf.expect("the arena lost the buffer");
+            assert_eq!(buf[..4], id.to_le_bytes(), "got another op's buffer");
+            self.buffers.release(buf);
+        }
+    }
+
+    #[hegel::state_machine]
+    impl ArenaModel {
+        #[rule(weight = 2.0)]
+        fn alloc(&mut self, _: TestCase) {
+            let id = self.next_id;
+            self.next_id += 1;
+            let buf = self.buffers.acquire().expect("one more buffer than slots");
+            match self.arena.alloc(create_op(id, buf)) {
+                Ok(h) => {
+                    assert!(
+                        self.used_slots < self.capacity,
+                        "alloc succeeded on a full arena"
+                    );
+                    self.used_slots += 1;
+                    self.in_flight.add((h.idx(), id));
+                    self.handles.add((h, id));
+                }
+                Err(op) => {
+                    assert_eq!(
+                        self.used_slots, self.capacity,
+                        "alloc refused with free slots"
+                    );
+                    self.reclaim(id, op.into_buf());
+                }
+            }
+        }
+
+        #[rule]
+        fn complete(&mut self, tc: TestCase) {
+            // A byte count, or -errno with errno <= 4095.
+            let result = tc.draw(gs::integers::<i32>().min_value(-4095));
+            let (idx, id) = tc.draw(self.in_flight.values_consumed());
+            match self.arena.complete(idx, result) {
+                Some(op) => {
+                    assert!(
+                        self.abandoned.remove(&id),
+                        "complete released an op that still has an owner"
+                    );
+                    self.used_slots -= 1;
+                    self.reclaim(id, op.into_buf());
+                }
+                None => {
+                    assert!(
+                        !self.abandoned.contains(&id),
+                        "complete kept an abandoned op"
+                    );
+                    self.results.insert(id, result);
+                }
+            }
+        }
+
+        #[rule]
+        fn try_take(&mut self, tc: TestCase) {
+            let (h, id) = tc.draw(self.handles.values_consumed());
+            match self.arena.try_take(h) {
+                Ok(out) => {
+                    assert_eq!(
+                        Some(out.result),
+                        self.results.remove(&id),
+                        "wrong result, or taken before completion"
+                    );
+                    self.used_slots -= 1;
+                    self.reclaim(id, out.buf);
+                }
+                Err(h) => {
+                    assert!(
+                        !self.results.contains_key(&id),
+                        "try_take refused a finished op"
+                    );
+                    self.handles.add((h, id));
+                }
+            }
+        }
+
+        #[rule]
+        fn abandon(&mut self, tc: TestCase) {
+            let (h, id) = tc.draw(self.handles.values_consumed());
+            match self.arena.abandon(h) {
+                Some(op) => {
+                    assert!(
+                        self.results.remove(&id).is_some(),
+                        "op released while the kernel holds it"
+                    );
+                    self.used_slots -= 1;
+                    self.reclaim(id, op.into_buf());
+                }
+                None => {
+                    assert!(
+                        !self.results.contains_key(&id),
+                        "abandon kept a finished op"
+                    );
+                    self.abandoned.insert(id);
+                }
+            }
+        }
+    }
+
+    #[hegel::test(test_cases = 2000)]
+    fn arena_state_machine(tc: TestCase) {
+        // Small capacities so the runner hits full and empty often.
+        let capacity = tc.draw(gs::integers::<u32>().min_value(1).max_value(8));
+        let model = ArenaModel {
+            arena: CompletionArena::new(capacity),
+            // One spare, so a refused alloc can carry a buffer too.
+            buffers: BufferPool::new(capacity as usize + 1),
+            capacity,
+            used_slots: 0,
+            next_id: 0,
+            in_flight: stateful::pool(&tc),
+            handles: stateful::pool(&tc),
+            abandoned: HashSet::new(),
+            results: HashMap::new(),
+        };
+        stateful::machine(model).steps(100).run(tc);
     }
 }
