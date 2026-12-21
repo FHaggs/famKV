@@ -1,6 +1,7 @@
 pub mod buf;
 pub mod completion;
 pub mod uring;
+pub mod sim;
 use std::io;
 use std::os::fd::RawFd;
 pub use buf::{Buf, BufferPool};

@@ -42,6 +42,8 @@ impl BufferPool {
     pub fn release(&mut self, buf: Buf) { self.free.push(buf); }
 }
 
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
