@@ -1,107 +1,191 @@
-# famKV
+# famlog
 
-A key-value store written in Rust, built to learn how storage engines work.
+A single-node, append-only log written in Rust. It is meant to sit behind a
+sequencer, or any other component that decides the order of events, and to be
+the durable journal of record for a low-latency system such as a trading
+platform.
 
 This is a learning project. It is not finished, not fast yet, and not something
 you should put data in. The goal is to understand the ideas by implementing
-them, including ideas from papers that look interesting along the way.
+them. It started as a key-value store (famKV); the log turned out to be the
+interesting part, so the scope narrowed to that.
 
-## The plan
+## What it is, and what it is not
 
-Three pieces, built in this order:
+- **Single node.** No consensus and no replication. Durability means an fsync
+  on one machine's disk.
+- **Order comes from the front.** The log does not pick an order between
+  producers. Whatever sits in front assigns sequence numbers; the log checks
+  them and makes them durable.
+- **Low latency first.** Predictable tail latency matters more than throughput.
+  That is why nothing is allocated, queued or blocked on the hot path.
+- **Not Kafka.** No partitions, consumer groups, brokers or cluster
+  membership.
 
-1. **An explicit IO layer on io_uring.** No async runtime. Every read, write
-   and fsync is submitted as an operation and collected later as a completion.
-   The components above it are state machines that advance through a `step()`
-   call.
-2. **An LSM tree on top of that IO layer.** Write-ahead log, memtable, sorted
-   files on disk, compaction.
-3. **MVCC, later.** Multiple versions per key so readers get a consistent
-   snapshot without blocking writers.
+## The interface
+
+A thin binary protocol over TCP. The front speaks it, and so do consumers.
+
+**Append.** Each append carries the sequence number the sender expects:
+`append(seq = N, records)`.
+
+| Case | Answer |
+| --- | --- |
+| `N == next` | Accepted. Acknowledged once it is durable. |
+| `N < next` | A duplicate. Re-acknowledged if the bytes match, refused otherwise. Retries are safe. |
+| `N > next` | A gap. Refused, with the log's `next`. |
+
+This keeps the front generic: a sequencer, a single producer or a test harness
+all speak the same contract.
+
+**Two watermarks.** `received` is the last record in memory; `durable` is the
+last record fsynced. Appends are acknowledged at `durable`.
+
+**Subscribe.** A consumer reads from a sequence number onwards, up to
+`durable` (safe) or up to `received` (faster, but those records may be lost in
+a crash). The consumer chooses.
 
 ## Design rules
 
-These are the constraints the code is written against:
+The code follows a TigerBeetle-inspired style:
 
-- **No allocation on the hot path.** Completion slots and IO buffers come from
-  pools sized at startup. When a pool is empty, the caller gets backpressure
-  instead of a new allocation.
-- **Let the compiler enforce correct use.** Completion handles and buffers
-  cannot be copied or cloned, and the calls that finish an operation take them
-  by value. Using a handle twice is a compile error, not a runtime bug.
-- **IO behind a trait.** The engine talks to an `Io` trait, not to io_uring
-  directly, so the same code can run against a simulated disk that injects
-  failures.
-- **Buffers stay put.** The kernel holds a pointer to a buffer while an
-  operation is in flight, so buffers are fixed, aligned blocks owned by the
-  operation until its completion arrives.
+- **No allocation after startup.** Completion slots, IO buffers, connections,
+  segments and queues are all sized when the process starts. No allocator
+  jitter, so latency is predictable, not just low.
+- **A limit on everything, refused at the edge.** When the log is full, the
+  front gets an immediate "full, retry at N", not a hidden queue that turns
+  overload into latency.
+- **One thread, explicit steps.** No async runtime. Components are state
+  machines that advance through a `step()` call. Every read, write, fsync,
+  accept, recv and send is submitted to io_uring and collected later as a
+  completion.
+- **The compiler enforces correct use.** Completion handles and buffers cannot
+  be copied, and the calls that finish an operation take them by value. Using
+  a handle twice is a compile error.
+- **IO behind a trait.** The engine talks to an `Io` trait, never to the file
+  system, sockets or the clock directly. The same code runs against a
+  simulated disk and network.
 
 ## Limits and backpressure
 
-Not allocating at runtime means everything has a fixed limit. The number of IO
-operations in flight is the size of the completion arena. The number of buffers
-in use is the size of the buffer pool. What happens at a limit depends on who
-hit it:
+Each component has a fixed budget, and the completion arena is sized as the
+sum of the budgets, so one component cannot starve another:
 
-- **Client requests are rejected at the edge.** A new `put` or `get` that
-  cannot be admitted is refused before it consumes anything. Queueing it would
-  only hide the overload.
-- **Internal IO is never dropped.** A WAL write or a compaction read that
-  cannot get a slot stays in its current state and tries again on the next
-  `step()`.
-- **Each component has a fixed budget.** The WAL may have at most N operations
-  in flight, compaction K, reads R, and the arena holds N + K + R slots. A
-  component that stays inside its budget always finds a free slot, so a full
-  arena is a bug to assert on, and compaction cannot starve the WAL.
+```text
+slots = CONNECTIONS_MAX * (RECV + SEND_MAX)
+      + WAL_WRITES + FSYNC
+      + SEGMENT_PREP
+      + CATCHUP_READS
+```
 
-Buffers follow the same rules. An operation that gets a buffer but no slot (or
-the reverse) gives back what it took.
+What happens at a limit depends on who hit it:
 
-## The LSM
+- **The front is refused at the edge.** If the log has no room, it stops
+  posting the next `recv` on that connection, and TCP pushes back on the
+  sender. Nothing is queued.
+- **Slow consumers are paused, then cut off.** Each connection has a bounded
+  send queue. A consumer that falls behind it is disconnected with
+  `shutdown()`; it never grows a queue.
+- **Internal IO is never dropped.** A WAL write that cannot get a slot stays in
+  its current state and tries again on the next `step()`.
+- **Connections and message size are capped at startup.** Larger messages are
+  rejected before they are read into a buffer.
 
-The starting point is a classic leveled LSM tree, with three decisions made up
-front so it fits the IO model:
+## Writing to disk
 
-1. **Fixed-size blocks and bounded table sizes.** One block size matches the
-   buffer pool, and bounded tables make the IO a compaction needs predictable.
-2. **Internal keys carry a sequence number from day one**: `(user_key, seq,
-   kind)`. MVCC then becomes keeping old versions and reading at a snapshot,
-   not a format change.
-3. **Compaction is incremental and driven by `step()`**, with a work budget per
-   step, instead of a background thread.
+### Group commit with a deadline
 
-Two things follow from the limits above:
+Records from the front are batched into one write and one fsync. A batch is
+flushed when it is full or when a deadline, counted in ticks, expires,
+whichever comes first. Acknowledgements go out only after the fsync completes,
+and the fsync is submitted only after the write completes.
 
-- **The memtable is a skiplist over a fixed-size arena.** A full arena is the
-  flush trigger.
-- **Write stalls are backpressure.** When the memtable is full and the flush
-  has not finished, or level 0 has too many tables, writes are rejected.
+### Recycled segments, never fresh extents
 
-## Ideas to try once the base works
+`fallocate` reserves blocks as *unwritten* extents on ext4 and XFS. The first
+write to each extent converts it, which is a metadata change, so that
+`fdatasync` must also commit the file system journal. That means extra writes,
+and latency spikes exactly at segment boundaries.
 
-| Idea | What changes | Why it fits |
-| --- | --- | --- |
-| WiscKey (FAST '16) | Values go to a separate log; the LSM keeps keys and pointers | Scans become many parallel random reads, which is where io_uring helps most |
-| Monkey (SIGMOD '17) | Bloom filters get a different size per level | Small, isolated change |
-| Dostoevsky (SIGMOD '18) | Lazy leveling: tiering in the upper levels, leveling in the last | Only the compaction policy changes |
+The fix is to never write to a fresh extent on the hot path:
+
+1. **A fixed set of segment files, reused in a ring.** When retention frees the
+   oldest segment, it becomes the next one to write. After the first lap,
+   every append overwrites blocks that are already written, so `fdatasync` only
+   flushes data. Disk use has a hard limit too: `SEGMENTS_MAX * SEGMENT_SIZE`.
+2. **The first lap is zero-filled ahead of time.** A background state machine
+   writes zeros into the next segment, a few blocks per `step()`, within its own
+   IO budget. At least one segment is always ready before the writer needs it.
+
+### Records that cannot lie
+
+A recycled segment still holds the previous lap's records. Each record header
+has a fixed size and carries its sequence number, a checksum of the record, and
+the checksum of the record before it (a hash chain). Recovery stops at the
+first record that does not continue the chain, so a stale record can never pass
+for a new one.
+
+### Recovery: a torn tail is not corruption
+
+Without replicas, a corrupt record cannot be repaired from somewhere else. So
+recovery must tell two cases apart:
+
+- **A torn or missing tail**, after the last fsync, is normal: it is truncated.
+- **A bad checksum inside the durable range** is data loss: the log stops and
+  reports it. It never silently truncates acknowledged records.
+
+To tell them apart, the log persists where `durable` was, in a small
+superblock written alternately to two copies.
+
+## Testing: deterministic simulation
+
+The `Io` trait has two backends: io_uring, and `SimIo`, a simulated disk and
+network driven by one seed. The seed decides completion order, latency, faults
+and time, so a failing run is reproduced exactly by rerunning its seed.
+
+`SimIo` reuses the real buffer pool and completion arena; only the kernel is
+fake. A shared model-based test runs against both backends, to check that the
+simulator behaves like the real thing.
+
+The simulator injects two classes of faults, and checks a different property
+for each:
+
+- **Faults the log must survive**: lost unsynced writes, torn writes, short
+  reads and writes, `EIO`, dropped connections, crashes at any tick. After
+  recovery, every acknowledged record is there, at its sequence number, and
+  nothing else is.
+- **Faults it cannot survive**: a corrupted sector inside the durable range.
+  Recovery must notice, and refuse to start. It must never serve wrong data.
+
+Property-based tests use Hegel (the `hegeltest` crate).
+
+## Roadmap
+
+1. `SimIo` for files, with the model-based test running on both backends.
+2. Segments: the fixed ring, zero-fill ahead of the writer, the superblock.
+   In both backends and in the simulator's crash model.
+3. Ticks: a logical clock in the `Io` trait, needed for the group-commit
+   deadline and, later, network timeouts.
+4. The log with group commit, tested with in-process producers and consumers.
+5. Network ops in the trait and the simulator, then the protocol on top.
+
+The network comes last because the log's correctness does not depend on it,
+and the hardest bugs, the durability ones, live in steps 2 and 4.
 
 ## Status
 
-Early. The types of the IO layer are in place; none of it is implemented yet.
-
 - [x] Buffer pool
 - [x] Completion arena and handles
-- [ ] io_uring backend (read, write, fsync)
-- [ ] Simulated IO backend for tests (DST)
-- [ ] Write-ahead log and recovery
-- [ ] Memtable
-- [ ] On-disk sorted files
-- [ ] Compaction
-- [ ] MVCC
+- [x] io_uring backend: read, write, fsync, open, close
+- [ ] Simulated IO backend (DST)
+- [ ] Segment ring, zero-fill, superblock
+- [ ] Ticks
+- [ ] Log with group commit and recovery
+- [ ] Network ops and protocol
 
 ## Layout
 
-```
+```text
 src/
   lib.rs
   main.rs
@@ -109,8 +193,9 @@ src/
     mod.rs          the Io trait and FileId
     buf.rs          buffer pool and buffer handles
     completion.rs   completion arena, slots and operations
+    uring.rs        io_uring backend
   wal/
-    mod.rs          write-ahead log writer
+    mod.rs          the log writer
 ```
 
 This will grow as the pieces above land.
@@ -120,20 +205,16 @@ This will grow as the pieces above land.
 - Linux with io_uring support
 - A recent Rust toolchain (the crate uses the 2024 edition)
 
-```
+```sh
 cargo build
 cargo test
 ```
 
 ## Background reading
 
-- O'Neil, Cheng, Gawlick, O'Neil. *The Log-Structured Merge-Tree (LSM-Tree)*, 1996.
-- Jens Axboe. *Efficient IO with io_uring*.
 - TigerBeetle. [*Tiger Style*](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md),
   for static allocation and putting a limit on everything.
 - Phil Eaton. [*A Database Without Dynamic Memory Allocation*](https://tigerbeetle.com/blog/2022-10-12-a-database-without-dynamic-memory/),
   TigerBeetle blog, 2022.
 - Peter Mbanugo. [*Why queues don't fix overload, and what to do instead*](https://pmbanugo.me/blog/why-queues-dont-fix-overload-and-what-to-do-instead).
-- Lu et al. *WiscKey: Separating Keys from Values in SSD-conscious Storage*, FAST 2016.
-- Dayan, Athanassoulis, Idreos. *Monkey: Optimal Navigable Key-Value Store*, SIGMOD 2017.
-- Dayan, Idreos. *Dostoevsky: Better Space-Time Trade-Offs for LSM-Tree Based Key-Value Stores via Adaptive Removal of Superfluous Merging*, SIGMOD 2018.
+- Jens Axboe. *Efficient IO with io_uring*.
