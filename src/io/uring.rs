@@ -176,7 +176,7 @@ mod tests {
     fn temp_path() -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("famkv-{}-{n}", std::process::id()))
+        std::env::temp_dir().join(format!("famlog-{}-{n}", std::process::id()))
     }
 
     /// A zeroed file with no name, so it disappears when closed. Opened with

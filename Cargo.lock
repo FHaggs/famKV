@@ -52,7 +52,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "famkv"
+name = "famlog"
 version = "0.1.0"
 dependencies = [
  "hegeltest",
