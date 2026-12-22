@@ -186,6 +186,38 @@ impl CompletionArena {
             ),
         }
     }
+
+    pub(crate) fn op_mut(&mut self, idx: u32) -> &mut Op {
+        match &mut self.slots[idx as usize] {
+            Slot::Pending(op) | Slot::Abandoned(op) => op,
+            other => unreachable!(
+                "op_mut on a slot that is not in flight. Slot state: {:?}",
+                other
+            ),
+        }
+    }
+
+    pub(crate) fn reset(
+        &mut self,
+        mut on_in_flight: impl FnMut(&Op),
+        mut on_reclaim: impl FnMut(Op),
+    ) {
+        let len = self.slots.len();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let next = (idx + 1 < len).then_some((idx + 1) as u32);
+            match std::mem::replace(slot, Slot::Free { next }) {
+                Slot::Pending(op) | Slot::Abandoned(op) => {
+                    on_in_flight(&op);
+                    on_reclaim(op);
+                }
+                Slot::Done { op, .. } => {
+                    on_reclaim(op);
+                }
+                Slot::Free { .. } => {}
+            }
+        }
+        self.free_head = Some(0);
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +293,129 @@ mod tests {
             .expect("arena has a free slot");
         arena.complete(h.idx(), 0);
         arena.complete(h.idx(), 0);
+    }
+
+    #[test]
+    fn op_mut_exposes_pending_and_abandoned_ops() {
+        let mut pool = crate::io::BufferPool::new(2);
+        let mut arena = CompletionArena::new(2);
+
+        let mut buf_a = pool.acquire().unwrap();
+        buf_a[0] = 1;
+        let h_a = arena
+            .alloc(Op::Read {
+                fd: FileId(10),
+                offset: 0,
+                buf: buf_a,
+            })
+            .unwrap();
+        if let Op::Read { buf, .. } = arena.op_mut(h_a.idx()) {
+            buf[0] = 42;
+        } else {
+            panic!("expected read op");
+        }
+        assert!(arena.complete(h_a.idx(), 4096).is_none());
+        let out = arena.try_take(h_a).unwrap();
+        let buf_a = out.buf.unwrap();
+        assert_eq!(buf_a[0], 42);
+        pool.release(buf_a);
+
+        let mut buf_b = pool.acquire().unwrap();
+        buf_b[0] = 2;
+        let h_b = arena
+            .alloc(Op::Read {
+                fd: FileId(11),
+                offset: 0,
+                buf: buf_b,
+            })
+            .unwrap();
+        let idx_b = h_b.idx();
+        assert!(arena.abandon(h_b).is_none());
+        if let Op::Read { buf, .. } = arena.op_mut(idx_b) {
+            buf[0] = 99;
+        } else {
+            panic!("expected read op");
+        }
+        let op = arena.complete(idx_b, 4096).unwrap();
+        let buf_b = op.into_buf().unwrap();
+        assert_eq!(buf_b[0], 99);
+        pool.release(buf_b);
+    }
+
+    #[test]
+    fn reset_distinguishes_in_flight_from_done_and_reuses_slots() {
+        let mut pool = crate::io::BufferPool::new(4);
+        let mut arena = CompletionArena::new(4);
+
+        let h_pending = arena
+            .alloc(Op::Write {
+                fd: FileId(1),
+                offset: 0,
+                buf: pool.acquire().unwrap(),
+            })
+            .unwrap();
+        let h_abandoned = arena
+            .alloc(Op::Write {
+                fd: FileId(2),
+                offset: 4096,
+                buf: pool.acquire().unwrap(),
+            })
+            .unwrap();
+        let h_done = arena
+            .alloc(Op::Write {
+                fd: FileId(3),
+                offset: 8192,
+                buf: pool.acquire().unwrap(),
+            })
+            .unwrap();
+        let _ = h_pending.idx();
+        assert!(arena.abandon(h_abandoned).is_none());
+        assert!(arena.complete(h_done.idx(), 4096).is_none());
+        let _ = h_done;
+
+        let mut in_flight_fds = Vec::new();
+        let mut reclaimed_fds = Vec::new();
+        arena.reset(
+            |op| match op {
+                Op::Write { fd, .. } | Op::Read { fd, .. } | Op::Fsync { fd } => {
+                    in_flight_fds.push(fd.0);
+                }
+            },
+            |op| {
+                match &op {
+                    Op::Write { fd, .. } | Op::Read { fd, .. } | Op::Fsync { fd } => {
+                        reclaimed_fds.push(fd.0);
+                    }
+                }
+                if let Some(buf) = op.into_buf() {
+                    pool.release(buf);
+                }
+            },
+        );
+
+        assert_eq!(in_flight_fds, vec![1, 2]);
+        assert_eq!(reclaimed_fds, vec![1, 2, 3]);
+
+        // All 4 slots and 4 buffers are reusable after reset.
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let buf = pool.acquire().expect("buffer reclaimed");
+            let h = arena
+                .alloc(Op::Write {
+                    fd: FileId(i),
+                    offset: 0,
+                    buf,
+                })
+                .expect("slot freed");
+            handles.push(h);
+        }
+        assert!(arena.alloc(Op::Fsync { fd: FileId(99) }).is_err());
+        for h in handles {
+            let idx = h.idx();
+            assert!(arena.complete(idx, 0).is_none());
+            let out = arena.try_take(h).unwrap();
+            pool.release(out.buf.unwrap());
+        }
     }
 }
 
