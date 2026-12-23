@@ -696,7 +696,7 @@ impl Io for SimIo {
 mod tests {
     use super::*;
     use crate::io::buf::BLOCK_SIZE;
-    use crate::io::contract_tests::{FILE_BLOCKS, TIMEOUT, TestIo, offset, run_file_model, wait};
+    use crate::io::contract_tests::{FILE_BLOCKS, TIMEOUT, offset, run_file_model, wait};
     use hegel::TestCase;
     use hegel::generators as gs;
     use std::time::Instant;
@@ -756,7 +756,7 @@ mod tests {
             seed,
             FaultConfig::reordering_only(),
         );
-        run_file_model(tc, TestIo::Sim(engine), fd, n_slots);
+        run_file_model(tc, engine, fd, n_slots);
     }
 
     #[test]
@@ -814,9 +814,7 @@ mod tests {
 
         let mut buf = engine.acquire().expect("a free buffer");
         buf.fill(2);
-        let buf = engine
-            .write(fd, offset(1), buf)
-            .expect_err("no free slot");
+        let buf = engine.write(fd, offset(1), buf).expect_err("no free slot");
         let buf = engine.read(fd, offset(1), buf).expect_err("no free slot");
         assert!(engine.fsync(fd).is_none(), "no free slot");
         assert!(buf.iter().all(|&b| b == 2), "refusal changed the buffer");

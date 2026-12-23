@@ -107,10 +107,7 @@ impl Io for IoUringEngine {
 
     fn fsync(&mut self, fd: FileId) -> Option<super::CompletionHandle> {
         let op = Op::Fsync { fd };
-        match self.submit(op) {
-            Ok(handle) => Some(handle),
-            Err(_) => None,
-        }
+        self.submit(op).ok()
     }
 
     fn try_take(
@@ -160,9 +157,9 @@ impl Io for IoUringEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::buf::BLOCK_SIZE;
-    use crate::io::contract_tests::{FILE_BLOCKS, TIMEOUT, TestIo, offset, run_file_model, wait};
     use crate::io::CompletionHandle;
+    use crate::io::buf::BLOCK_SIZE;
+    use crate::io::contract_tests::{FILE_BLOCKS, TIMEOUT, offset, run_file_model, wait};
     use hegel::TestCase;
     use hegel::generators as gs;
     use std::fs::File;
@@ -247,7 +244,7 @@ mod tests {
         let n_slots = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
         let file = temp_file();
         let fd = id(&file);
-        let engine = TestIo::Uring(IoUringEngine::new(n_slots + 1, n_slots as u32));
+        let engine = IoUringEngine::new(n_slots + 1, n_slots as u32);
         run_file_model(tc, engine, fd, n_slots);
     }
 

@@ -20,10 +20,14 @@ pub struct Buf(&'static mut Block);
 
 impl Deref for Buf {
     type Target = [u8];
-    fn deref(&self) -> &[u8] { &self.0.0 }
+    fn deref(&self) -> &[u8] {
+        &self.0.0
+    }
 }
 impl DerefMut for Buf {
-    fn deref_mut(&mut self) -> &mut [u8] { &mut self.0.0 }
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0.0
+    }
 }
 
 pub struct BufferPool {
@@ -34,14 +38,19 @@ impl BufferPool {
     pub fn new(n_blocks: usize) -> Self {
         let blocks = vec![Block([0; BLOCK_SIZE]); n_blocks].into_boxed_slice();
         let blocks: &'static mut [Block] = Box::leak(blocks);
-        Self { free: blocks.iter_mut().map(Buf).collect() }
+        Self {
+            free: blocks.iter_mut().map(Buf).collect(),
+        }
     }
 
-    pub fn acquire(&mut self) -> Option<Buf> { self.free.pop() }
+    pub fn acquire(&mut self) -> Option<Buf> {
+        self.free.pop()
+    }
 
-    pub fn release(&mut self, buf: Buf) { self.free.push(buf); }
+    pub fn release(&mut self, buf: Buf) {
+        self.free.push(buf);
+    }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -56,7 +65,9 @@ mod tests {
     #[test]
     fn test_exact_limit() {
         let mut pool = BufferPool::new(32);
-        let buffers = (0..32).map(|_| pool.acquire().expect("Should have enough buffers")).collect::<Vec<_>>();
+        let buffers = (0..32)
+            .map(|_| pool.acquire().expect("Should have enough buffers"))
+            .collect::<Vec<_>>();
         let none_buf = pool.acquire();
         assert!(none_buf.is_none(), "Should not have any more buffers");
         for buf in buffers {
@@ -71,5 +82,4 @@ mod tests {
         let buf2 = pool.acquire().expect("Should have a second buffer");
         assert_ne!(buf1.as_ptr(), buf2.as_ptr(), "Buffers should be distinct");
     }
-        
 }

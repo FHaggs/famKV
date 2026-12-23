@@ -1,12 +1,12 @@
 pub mod buf;
 pub mod completion;
-pub mod uring;
 pub mod sim;
+pub mod uring;
+pub use buf::{Buf, BufferPool};
+pub(crate) use completion::{CompletionArena, Op};
+pub use completion::{CompletionHandle, Output};
 use std::io;
 use std::os::fd::RawFd;
-pub use buf::{Buf, BufferPool};
-pub use completion::{CompletionHandle, Output};
-pub(crate) use completion::{CompletionArena, Op};
 
 /// Identifies an open file.
 ///
@@ -52,12 +52,9 @@ pub trait Io {
 #[cfg(test)]
 pub(crate) mod contract_tests {
     use super::buf::BLOCK_SIZE;
-    use super::sim::SimIo;
-    use super::uring::IoUringEngine;
     use super::{Buf, CompletionHandle, FileId, Io, Output};
     use hegel::TestCase;
     use hegel::generators as gs;
-    use std::io;
     use std::time::{Duration, Instant};
 
     /// Size of the test file, in blocks.
@@ -83,83 +80,6 @@ pub(crate) mod contract_tests {
         panic!("no completion after {TIMEOUT:?}");
     }
 
-    pub(crate) enum TestIo {
-        Uring(IoUringEngine),
-        Sim(SimIo),
-    }
-
-    impl Io for TestIo {
-        fn open(&mut self, path: &str) -> io::Result<FileId> {
-            match self {
-                TestIo::Uring(e) => e.open(path),
-                TestIo::Sim(e) => e.open(path),
-            }
-        }
-
-        fn close(&mut self, fd: FileId) -> io::Result<()> {
-            match self {
-                TestIo::Uring(e) => e.close(fd),
-                TestIo::Sim(e) => e.close(fd),
-            }
-        }
-
-        fn acquire(&mut self) -> Option<Buf> {
-            match self {
-                TestIo::Uring(e) => e.acquire(),
-                TestIo::Sim(e) => e.acquire(),
-            }
-        }
-
-        fn release(&mut self, buf: Buf) {
-            match self {
-                TestIo::Uring(e) => e.release(buf),
-                TestIo::Sim(e) => e.release(buf),
-            }
-        }
-
-        fn read(&mut self, fd: FileId, offset: u64, buf: Buf) -> Result<CompletionHandle, Buf> {
-            match self {
-                TestIo::Uring(e) => e.read(fd, offset, buf),
-                TestIo::Sim(e) => e.read(fd, offset, buf),
-            }
-        }
-
-        fn write(&mut self, fd: FileId, offset: u64, buf: Buf) -> Result<CompletionHandle, Buf> {
-            match self {
-                TestIo::Uring(e) => e.write(fd, offset, buf),
-                TestIo::Sim(e) => e.write(fd, offset, buf),
-            }
-        }
-
-        fn fsync(&mut self, fd: FileId) -> Option<CompletionHandle> {
-            match self {
-                TestIo::Uring(e) => e.fsync(fd),
-                TestIo::Sim(e) => e.fsync(fd),
-            }
-        }
-
-        fn try_take(&mut self, h: CompletionHandle) -> Result<Output, CompletionHandle> {
-            match self {
-                TestIo::Uring(e) => e.try_take(h),
-                TestIo::Sim(e) => e.try_take(h),
-            }
-        }
-
-        fn step(&mut self) -> io::Result<()> {
-            match self {
-                TestIo::Uring(e) => e.step(),
-                TestIo::Sim(e) => e.step(),
-            }
-        }
-
-        fn abandon(&mut self, h: CompletionHandle) {
-            match self {
-                TestIo::Uring(e) => e.abandon(h),
-                TestIo::Sim(e) => e.abandon(h),
-            }
-        }
-    }
-
     enum Kind {
         Read { want: u8 },
         Write,
@@ -175,8 +95,8 @@ pub(crate) mod contract_tests {
     /// The engine is a file you can write to and read back, with several ops
     /// in flight. The kernel/simulator picks when each one completes, so every
     /// assertion holds for any timing.
-    struct FileModel {
-        engine: TestIo,
+    struct FileModel<I: Io> {
+        engine: I,
         fd: FileId,
         n_slots: usize,
         /// The model: the byte each block is filled with.
@@ -189,7 +109,7 @@ pub(crate) mod contract_tests {
         abandoned: usize,
     }
 
-    impl FileModel {
+    impl<I: Io> FileModel<I> {
         fn idle_block(&self, tc: &TestCase) -> usize {
             let block = tc.draw(gs::integers::<usize>().max_value(FILE_BLOCKS - 1));
             tc.assume(!self.busy[block]);
@@ -252,7 +172,7 @@ pub(crate) mod contract_tests {
     }
 
     #[hegel::state_machine]
-    impl FileModel {
+    impl<I: Io> FileModel<I> {
         #[rule]
         fn write(&mut self, tc: TestCase) {
             let block = self.idle_block(&tc);
@@ -345,7 +265,7 @@ pub(crate) mod contract_tests {
         }
     }
 
-    pub(crate) fn run_file_model(tc: TestCase, engine: TestIo, fd: FileId, n_slots: usize) {
+    pub(crate) fn run_file_model(tc: TestCase, engine: impl Io, fd: FileId, n_slots: usize) {
         let model = FileModel {
             engine,
             fd,
