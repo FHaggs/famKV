@@ -1,25 +1,140 @@
-// Simulated deterministic IO for the simulator
-use super::{BufferPool, CompletionArena, Io, FileId, Buf, Op};
+use std::collections::{BTreeMap, BTreeSet};
+use super::buf::BLOCK_SIZE;
 
-pub struct SimIo{
-    pool: BufferPool,
-    arena: CompletionArena,
+// Simulated deterministic IO for the simulator
+use super::{Buf, BufferPool, CompletionArena, FileId, Io, Op};
+use crate::prng::{Prng, Ratio};
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaultConfig {
+    pub read_latency_mean: u64,
+    pub write_latency_mean: u64,
+    pub fsync_latency_mean: u64,
+    pub clog_prob: Ratio,
+    pub clog_duration_min: u64,
+    pub clog_duration_max: u64,
+    pub clog_extra_ticks: u64,
+    pub short_read_prob: Ratio,
+    pub short_write_prob: Ratio,
+    pub read_eio_prob: Ratio,
+    pub write_eio_prob: Ratio,
+    pub fsync_eio_prob: Ratio,
+    pub crash_drop_prob: Ratio,
+    pub crash_tear_prob: Ratio,
 }
 
-enum Faults {
-    None,
+impl FaultConfig {
+    /// Deterministic 1-tick completions with no faults or clogs.
+    pub const fn none() -> Self {
+        Self {
+            read_latency_mean: 1,
+            write_latency_mean: 1,
+            fsync_latency_mean: 1,
+            clog_prob: Ratio::ZERO,
+            clog_duration_min: 0,
+            clog_duration_max: 0,
+            clog_extra_ticks: 0,
+            short_read_prob: Ratio::ZERO,
+            short_write_prob: Ratio::ZERO,
+            read_eio_prob: Ratio::ZERO,
+            write_eio_prob: Ratio::ZERO,
+            fsync_eio_prob: Ratio::ZERO,
+            crash_drop_prob: Ratio::ZERO,
+            crash_tear_prob: Ratio::ZERO,
+        }
+    }
+
+    /// Variable latencies that reorder completions without injecting errors.
+    pub const fn reordering_only() -> Self {
+        Self {
+            read_latency_mean: 3,
+            write_latency_mean: 4,
+            fsync_latency_mean: 8,
+            ..Self::none()
+        }
+    }
+    
+    /// Swarm-testing fault profile drawn from `prng`.
+    ///
+    /// Different seeds turn different fault classes on or off so runs explore
+    /// distinct regimes (heavy reordering, clogs, short IO, EIO bursts, crashes).
+    pub fn random(prng: &mut Prng) -> Self {
+        let maybe_ratio = |prng: &mut Prng, enable_prob: Ratio, max_num: u64, den: u64| {
+            if prng.chance(enable_prob) {
+                Ratio::new(prng.range_inclusive(1, max_num), den)
+            } else {
+                Ratio::ZERO
+            }
+        };
+        
+        let clogs_on = prng.chance(Ratio::new(1, 2));
+        let (clog_prob, clog_duration_min, clog_duration_max, clog_extra_ticks) = if clogs_on {
+            let min = prng.range_inclusive(2, 10);
+            let max = prng.range_inclusive(min, min + 20);
+            (
+                Ratio::new(prng.range_inclusive(1, 10), 100),
+                min,
+                max,
+                prng.range_inclusive(5, 25),
+            )
+        } else {
+            (Ratio::ZERO, 0, 0, 0)
+        };
+        
+        Self {
+            read_latency_mean: prng.range_inclusive(1, 6),
+            write_latency_mean: prng.range_inclusive(1, 8),
+            fsync_latency_mean: prng.range_inclusive(2, 16),
+            clog_prob,
+            clog_duration_min,
+            clog_duration_max,
+            clog_extra_ticks,
+            short_read_prob: maybe_ratio(prng, Ratio::new(1, 2), 15, 100),
+            short_write_prob: maybe_ratio(prng, Ratio::new(1, 2), 15, 100),
+            read_eio_prob: maybe_ratio(prng, Ratio::new(1, 2), 10, 100),
+            write_eio_prob: maybe_ratio(prng, Ratio::new(1, 2), 10, 100),
+            fsync_eio_prob: maybe_ratio(prng, Ratio::new(1, 2), 10, 100),
+            crash_drop_prob: maybe_ratio(prng, Ratio::new(2, 3), 100, 100),
+            crash_tear_prob: maybe_ratio(prng, Ratio::new(2, 3), 60, 100),
+        }
+    }
+}
+
+pub struct SimIo {
+    pool: BufferPool,
+    arena: CompletionArena,
+    in_flight_handles: BTreeSet<u32>,
+    open_fds: BTreeMap<FileId, usize>,
+    disk: SimDisk,
 }
 
 /// The disk. Outlives a crash; everything else does not.
-pub struct SimDisk { files: Vec<SimFile> }      // FileId = index into files
+pub struct SimDisk {
+    files: Vec<SimFile>,
+} // FileId = index into files
+
+const SECTOR_SIZE: usize = 512;
+const SECTORS_PER_BLOCK: usize = BLOCK_SIZE / SECTOR_SIZE;
+
+type BlockBytes = [u8; BLOCK_SIZE];
+
+enum DiskBlock {
+    // On non-volatile flash. Guaranteed to survive power loss as-is.
+    Clean(BlockBytes),
+    // Modified since the last `fsync`.
+    Dirty {
+        /// What was on flash at the last `fsync`.
+        media: BlockBytes,
+        /// What sits in the drive's volatile RAM cache (`read` sees this).
+        volatile: BlockBytes,    
+    }
+}
 
 struct SimFile {
     path: String,
-    data: Vec<u8>,          // what reads see
-    durable: Vec<u8>,       // what survives a crash
-    open: bool,
+    blocks: Vec<DiskBlock>,
 }
-
 
 impl Io for SimIo {
     fn open(&self, path: &str) -> std::io::Result<FileId> {
@@ -27,6 +142,7 @@ impl Io for SimIo {
     }
 
     fn close(&self, fd: FileId) -> std::io::Result<()> {
+        // Lets assert a closed file does not have in-flight ops
         todo!()
     }
 
@@ -50,7 +166,10 @@ impl Io for SimIo {
         todo!()
     }
 
-    fn try_take(&mut self, h: super::CompletionHandle) -> Result<super::Output, super::CompletionHandle> {
+    fn try_take(
+        &mut self,
+        h: super::CompletionHandle,
+    ) -> Result<super::Output, super::CompletionHandle> {
         todo!()
     }
 
