@@ -1,436 +1,341 @@
 # famlog
 
-A single-node, append-only log written in Rust. It is meant to sit behind a
-sequencer, or any other component that decides the order of events, and to be
-the durable journal of record for a low-latency system such as a trading
-platform.
+An embedded, single-threaded, circular write-ahead log (`Wal<I: Io>`) written in
+Rust. It is meant to sit inside a storage engine or deterministic state machine
+— such as a future key-value store (`famKV`) — and give it fast, predictable
+crash durability on local NVMe with `io_uring`.
 
 This is a learning project. It is not finished, not fast yet, and not something
 you should put data in. The goal is to understand the ideas by implementing
-them. It started as a key-value store (famKV); the log turned out to be the
-interesting part, so the scope narrowed to that.
+them. It started as a key-value store (`famKV`); the WAL turned out to be the
+piece worth getting right first, so this crate builds it standalone.
 
 ## What it is, and what it is not
 
-- **Single node.** No consensus and no replication. Durability means an
-  `fdatasync` on one machine's disk.
-- **Order comes from the front.** The log does not pick an order between
-  producers. Whatever sits in front assigns sequence numbers; the log checks
-  them and makes them durable.
-- **Low latency first.** Predictable tail latency matters more than throughput.
-  That is why nothing is allocated, queued or blocked on the hot path — neither
-  in user space nor in kernel socket buffers.
-- **Not Kafka.** No partitions, consumer groups, server-side consumer cursors,
-  brokers or cluster membership.
+- **An embedded library, not a server.** No sockets, wire protocol, or threads
+  of its own. The host engine drives `Wal<I: Io>` directly in its own event
+  loop alongside `Io::step()`.
+- **Circular and checkpoint-driven.** Disk use is fixed at format time. As the
+  host engine snapshots or flushes its state elsewhere, it advances a
+  `checkpoint` watermark so old ring space can be reused — like TigerBeetle's
+  WAL or FASTER's `FasterLog`.
+- **Low, predictable latency first.** Nothing is allocated, queued without
+  bound, or blocked on the hot path. Two contiguous batch buffers sit hot in L2
+  cache, and flushes use `O_DIRECT` + `fdatasync` over pre-written blocks so
+  the filesystem journal stays out of the way.
+- **Single node.** No consensus, replication, or object-storage tiering.
+  Durability means `fdatasync` on one machine's disk.
 
 ## The interface
 
-A thin binary protocol over TCP (`TCP_NODELAY` on every socket). The front
-speaks it, and so do consumers.
+Records are addressed by a monotonic 64-bit **`Lsn`** (log sequence number):
+the logical byte offset where the record ends in the infinite stream
+(`block_num * 4096 + offset_in_block`).
 
-**Handshake.** On connect, the front sends `hello(last_acked)`: the highest
-sequence number it ever saw acknowledged. If the log recovered below
-`last_acked`, it halts and reports data loss instead of accepting new writes.
-`HelloAck` returns the current watermarks (`next`, `durable`, `archived`) and
-the front's in-flight batch window (`2` batches: one syncing to disk, one
-staging in memory).
+Using a logical byte offset instead of a record counter does two jobs at once:
+`wal.durable_lsn() >= lsn` is a plain `u64` comparison, and `lsn >> 12` maps any
+`Lsn` directly to its `4 KiB` logical `block_num` in `O(1)` with no lookup
+table or sparse index.
 
-**Append.** Each append carries the sequence number the sender expects:
-`append(seq = N, records)`.
+```text
+format(io, path, ring_blocks)                 // pre-allocate and zero-fill wal.ring once
+recover(io, fd, db_checkpoint, on_record)     // verify ring, replay records > checkpoint, settle tip
 
-| Case | Answer |
+wal.append(payload) -> Result<Lsn, AppendErr> // stage into memory; assign Lsn
+wal.step(&mut io)   -> Result<Progress, Err>  // seal, submit write -> fdatasync, reap completions
+wal.durable_lsn()   -> Lsn                    // highest Lsn guaranteed durable on disk
+wal.checkpoint(lsn)                           // allow ring blocks before lsn to be reclaimed
+```
+
+| `append` error | Meaning |
 | --- | --- |
-| `N == next` | Accepted into the staging batch. Acknowledged once `durable` covers it. |
-| `dedup_floor <= N < next` | Checked against a fixed in-memory ring of recent checksums (never a disk read). If it matches and is already `<= durable`, re-acknowledged at once; if still syncing (`> durable`), acknowledged when its `fdatasync` completes; if bytes or batch boundaries differ, refused (`Conflict`). |
-| `N < dedup_floor` | Too old to verify in memory. Refused (`TooOldToVerify`) with `next` and `durable`. |
-| `N > next` | A gap. Refused (`Gap`) with `next` and `durable`. |
+| `TooLarge` | Record cannot fit in an empty batch of `MAX_BATCH_BLOCKS`. |
+| `StageFull` | Current `staging` buffer cannot fit the record while `flushing` is still in flight. Caller retries after `step()` advances `durable_lsn`. |
+| `RingFull` | Uncheckpointed data fills `wal.ring`. Caller must advance `checkpoint(lsn)` before appending more. |
+| `Halted` | A prior `write` or `fdatasync` failed (`EIO`). The WAL refuses further writes until re-opened through recovery. |
 
-This keeps the front generic: a sequencer, a single producer or a test harness
-all speak the same contract, and retries within the dedup window are safe
-without pulling disk reads onto the write path.
+**Watermarks.** At every point in time:
 
-**Watermarks.** `received` is the last record sealed into a batch in memory;
-`durable` is the last record `fdatasync`ed to disk. Appends are acknowledged at
-`durable`. A third, `archived`, governs rotation; see
-[Rotation and archiving](#rotation-and-archiving).
+```text
+durable_checkpoint <= requested_checkpoint <= durable <= flushing <= staged
+```
 
-**Fetch (stateless pull).** Consumers pull bounded slices of raw 4 KiB frames:
-`fetch(from = seq, max_blocks, up_to, wait_ticks, hint)`.
-
-- **No consumer state in the log.** The server holds no cursors, subscriptions
-  or per-consumer queues between requests. Only `archived` is tracked, as a
-  single monotonic watermark.
-- **`durable` or `received`.** A consumer chooses whether to read up to
-  `durable` (safe) or up to `received` (faster, even while the disk write is
-  still in flight, though those records may be lost in a crash).
-- **Tail wakeup without polling (`wait_ticks`).** If `from` is at the tip, the
-  connection slot can wait up to `wait_ticks` and wake on the exact `step()`
-  when `received` or `durable` advances, giving push-like latency with pull
-  semantics.
-- **`O(1)` sequential lookup (`hint`).** Each `fetch` response returns a
-  stateless `(epoch, block_idx)` hint. Passing it back on the next sequential
-  fetch addresses the exact 4 KiB block in one check; cold fetches without a
-  hint binary-search the hot ring or use a tiny static sparse index in memory.
+- `staged`: records copied into the in-memory `staging` buffer.
+- `flushing`: sealed batch currently in `O_DIRECT` `write` or `fdatasync`.
+- `durable`: `fdatasync` completed; host DB may acknowledge operations with
+  `lsn <= durable`.
+- `requested_checkpoint`: latest `Lsn` the host DB confirmed durable in its own
+  snapshot/table files.
+- `durable_checkpoint`: checkpoint value persisted inside the most recent
+  `fdatasync`ed WAL batch on disk.
 
 ## Design rules
 
 The code follows a TigerBeetle-inspired style:
 
-- **No allocation after startup.** Completion slots, the 4 KiB buffer pool,
-  dedup metadata, connections, segments and sparse indexes are all sized when
-  the process starts. No allocator jitter, so latency is predictable, not just
-  low.
-- **A limit on everything, refused explicitly at the edge.** Overload never
-  hides in a user-space queue or a kernel TCP buffer: the front gets an
-  immediate rejection frame with watermarks, and pull consumers bound their own
-  responses per `fetch`.
-- **One thread, explicit steps.** No async runtime. Components are state
-  machines that advance through a `step()` call. Every read, write,
-  `fdatasync`, accept, recv and send is submitted to io_uring and collected
-  later as a completion.
-- **The compiler enforces correct use.** Completion handles and buffers implement
-  neither `Clone` nor `Copy`. Mutable `Buf` handles are exclusively owned (for
-  staging, `read`, `recv` and zero-fill); sealing a batch freezes `Buf` into an
-  immutable `FrozenBuf` tracked by a non-atomic refcount inside `BufferPool`
-  (for `write`, `send` and the hot tail cache). Every share and release goes
-  through `Io`, so mutating an in-flight buffer or overwriting a cached page is
-  a compile error.
-- **IO behind a trait.** The engine talks to an `Io` trait, never to the file
-  system, sockets or the clock directly. The same code runs against a
-  simulated disk and network.
+- **No allocation after startup.** Completion slots and aligned IO buffers are
+  allocated once when the engine starts. No allocator jitter on the write path.
+- **A limit on everything, surfaced explicitly.** Overload never hides in an
+  unbounded queue: `append` returns `StageFull` or `RingFull` immediately so the
+  host engine can apply backpressure at its edge.
+- **One thread, explicit steps.** No `async` runtime or background threads.
+  State machines advance through `step(&mut io)`. Every read, write, and
+  `fdatasync` is submitted to `io_uring` and collected later as a completion.
+- **The compiler enforces DMA safety.** Completion handles and IO buffers
+  implement neither `Clone` nor `Copy`. Owned, 4 KiB-aligned `AlignedBuf`
+  buffers (sized to `n_blocks * 4096` at startup) move by value into `Io::read`
+  and `Io::write` and return in `Output` only after the kernel completes the
+  operation, so mutating or reusing an in-flight DMA buffer is a compile error.
+- **IO behind a trait.** `Wal` talks only to `Io`, never to the filesystem
+  directly. The exact same state machine runs against `IoUringEngine` and
+  `SimIo`.
 
-## Limits, zero-copy sharing and backpressure
+## Memory and IO budget
 
-`BufferPool` is the only 4 KiB block memory in the process. Both the completion
-arena and the buffer pool are sized at startup as the sum of fixed component
-budgets, so no component can starve another:
+In an embedded database, steady-state reads hit the database's own in-memory
+index or page cache — never the WAL. The WAL is read only once, at startup
+recovery. That eliminates any hot-tail read cache or per-block refcounting:
 
-```text
-slots  = CONNECTIONS_MAX * (RECV + SEND_MAX)
-       + WAL_WRITES + FSYNC
-       + SEGMENT_PREP
-       + CATCHUP_READS
-
-blocks = HOT_BLOCKS                           // recent FrozenBufs kept by the WAL
-       + WAL_WRITES * 2                       // 1 flushing batch + 1 staging batch
-       + SEGMENT_PREP                         // background zero-fill
-       + CATCHUP_READS                        // cold disk reads for lagging fetches
-       + CONNECTIONS_MAX * (RECV + SEND_MAX)  // worst-case recv + evicted sends still in flight
-```
-
-### Zero-copy tail out of `BufferPool`
-
-When the WAL seals a staging batch, its 4 KiB `Buf`s are frozen into
-`FrozenBuf`s. One share goes to `io.write`, and one stays in the WAL's fixed
-`HOT_BLOCKS` ring. A `fetch` hitting `HOT_BLOCKS` — whether for `received`
-(while `io.write` is still in flight), for `durable`, or from the archiver —
-shares that same `FrozenBuf` straight into `io.send`. NVMe and NIC DMA read the
-exact same physical 4 KiB page with zero copies. Even if a slow `send` keeps an
-evicted `FrozenBuf` alive after `HOT_BLOCKS` wraps, at most
-`CONNECTIONS_MAX * SEND_MAX` blocks can be pinned that way, which is already in
-the pool budget.
-
-### Backpressure that stays out of kernel space
-
-Stopping `recv` on overload looks simple, but it silently moves the queue into
-kernel `SO_RCVBUF` and the sender's `SO_SNDBUF`, turning overload into
-megabytes of hidden latency and head-of-line blocking. `famlog` keeps kernel
-socket buffers empty in both directions:
-
-- **Front (ingress): 2-batch window + always-drain `Reject`.** With one
-  `fdatasync` pipeline, queuing more than two batches (one syncing, one
-  staging) adds zero throughput and pure latency. `HelloAck` grants a 2-batch
-  window, and sockets clamp `SO_RCVBUF`. If the segment ring is full or a peer
-  exceeds its window, the log *keeps* draining `recv` into the connection's
-  static buffer, drops the payload in user space, and immediately sends a small
-  `Reject` (`RingFull`, `StageFull`, `Gap`, `Conflict`, `TooOldToVerify`) with
-  current watermarks. Only a wedged peer that stops reading its responses is
-  closed.
-- **Consumers (egress): pull `fetch` is its own credit grant.** Each connection
-  allows one `fetch` in flight, returning at most `FETCH_MAX_BLOCKS` 4 KiB
-  blocks. The log never pushes unasked, so `SO_SNDBUF` cannot flood. A slow
-  consumer costs nothing between fetches: if it slips past `HOT_BLOCKS`, its
-  fetches use the bounded `CATCHUP_READS` budget from disk; if it slips past
-  the disk ring, `fetch` returns `TooOld`. Only a consumer whose in-flight
-  `send` stalls past `SEND_TIMEOUT_TICKS` is closed — and because consumers are
-  stateless, reconnecting is free.
-- **Internal IO is never dropped.** A WAL write or zero-fill step that cannot
-  get a slot stays in its current state and retries on the next `step()`.
-- **Connections and batch size are capped at startup.** Oversized frames are
-  rejected from their header before payload bytes are staged.
+- **Two batch buffers (`staging` and `flushing`).** Each is a contiguous
+  `AlignedBuf` of `MAX_BATCH_BLOCKS * 4 KiB` (for example, `2 × 64 KiB = 128 KiB`,
+  fitting in L2 cache). While `flushing` is owned by `Io`, `append` packs new
+  records into `staging`; sealing swaps the two handles with zero copies and no
+  in-memory wrap-around logic.
+- **Three completion slots.** At most one batch flushes at a time: `1` `write`
+  SQE (`2` only when a multi-block batch straddles the end of `wal.ring`),
+  followed serially by `1` `fdatasync` SQE.
 
 ## Writing to disk
 
-### Group commit aligned to 4 KiB blocks
+### Work-conserving group commit aligned to 4 KiB blocks
 
-Records from the front accumulate directly into `1..=WAL_WRITES` mutable 4 KiB
-`Buf`s. A batch is sealed and flushed when it fills `WAL_WRITES` blocks or when
-a tick deadline expires (as soon as any previous flush finishes). The remainder
-of the last 4 KiB block is zero-padded, block headers and checksums are stamped,
-and the frozen blocks are written with `O_DIRECT` and committed with one
-`fdatasync` (`IORING_FSYNC_DATASYNC`).
+Artificial group-commit timers add latency when traffic is light. `famlog` uses
+**work-conserving group commit** instead (no clock required):
 
-Acknowledgements go out only after `fdatasync` completes, and `fdatasync` is
-submitted only after all block writes in the batch complete. Because every
-flush writes whole, disjoint 4 KiB blocks, an already-durable block is **never**
-partially rewritten — a power cut during batch `B + 1` can physically never tear
-durable records in batch `B`.
+1. If no flush is in flight when `step()` runs and `staging` is non-empty,
+   `staging` seals and flushes **immediately** — zero added delay.
+2. While that batch is writing and syncing on NVMe, incoming `append` calls
+   naturally coalesce into `staging` (up to `MAX_BATCH_BLOCKS`) and flush
+   together on the exact `step()` when `fdatasync` completes.
 
-### Recycled segments, never fresh extents
+When a batch seals, the remainder of its final 4 KiB block is zero-padded,
+headers and CRCs are stamped on every block in the batch, and the blocks are
+written with `O_DIRECT` and committed with one `fdatasync`
+(`IORING_FSYNC_DATASYNC`) submitted **only after** the write completion(s)
+arrive.
 
-`fallocate` reserves blocks as *unwritten* extents on ext4 and XFS. The first
-write to each extent converts it, which is a metadata change, so `fdatasync`
-must also commit the file system journal (and plain `fsync` commits `mtime`
-metadata regardless). That means extra writes and latency spikes at segment
-boundaries.
+Because every flush writes whole, disjoint 4 KiB blocks, normal operation
+**never** partially rewrites an already-durable block — a power cut during batch
+`B + 1` cannot tear durable records in batch `B`.
 
-The fix is `O_DIRECT` + `fdatasync` over blocks that are already written:
+### One pre-allocated circular ring file
 
-1. **A fixed set of segment files, reused in a ring.** When retention frees the
-   oldest segment, it becomes the next one to write. After the first lap,
-   every append overwrites allocated, written blocks, so `fdatasync` only
-   flushes data. Disk use has a hard limit too: `SEGMENTS_MAX * SEGMENT_SIZE`.
-2. **The first lap is zero-filled ahead of time.** A background state machine
-   writes zeros into uninitialized segments, a few blocks per `step()`, within
-   its own `SEGMENT_PREP` budget. At least one segment is always ready before
-   the writer needs it.
+`fallocate` reserves unwritten extents on ext4 and XFS; the first write to each
+extent converts it and forces `fdatasync` to commit the filesystem metadata
+journal (and plain `fsync` commits `mtime` regardless).
 
-### Self-describing 4 KiB blocks and hash-chained frames
+The fix is one fixed file (`wal.ring`) of `RING_BLOCKS` 4 KiB blocks, zero-filled
+and synced once by `format` (along with its parent directory), then opened with
+`O_DIRECT`:
 
-A recycled segment still holds the previous lap's bytes, and there is **no
-separate superblock file** (which would either require a second serial
-`fdatasync` on every commit or lag behind `durable`). Instead, the segment
-files describe themselves:
+- Every logical block `block_num: u64` (`0, 1, 2, ...`) maps to
+  `disk_offset = (block_num % RING_BLOCKS) * 4096`, with
+  `lap = block_num / RING_BLOCKS`.
+- Every append after lap 0 overwrites allocated, already-written blocks, so
+  `fdatasync` flushes data only.
+- No segment files, rotation state machine, `SegmentHeader`, `Seal` frames, or
+  background zero-filler exist at runtime.
 
-- **Monotonic `epoch`.** Every segment lifetime gets a strictly increasing
-  `epoch: u64` (`0, 1, 2, ...`), stored in `slot = epoch % SEGMENTS_MAX`.
-- **16-byte physical header on every 4 KiB block:**
-  `[epoch: u64 | kind: u8 | block_idx: u8 | frame_blocks: u16 | block_crc32: u32]`.
-  Every 4 KiB block on disk independently identifies which lap wrote it, where
-  it sits in its frame, and whether its bytes arrived intact.
-- **Logical frames:**
-  - `SegmentHeader` (block `0` of a slot): `epoch`, `first_seq`,
-    `prev_frame_hash`, plus piggybacked `archived` and `oldest_live_epoch`.
-  - `Batch` (`1..=WAL_WRITES` blocks): `first_seq`, `record_count`,
-    `payload_bytes`, `prev_frame_hash`, piggybacked `archived` and
-    `oldest_live_epoch`, and packed `[len, timestamp, payload]` records.
-  - `Seal` (1 block): closes a slot with its `last_seq` and final frame hash
-    before advancing to `epoch + 1`.
+### Checkpoint-driven reclamation without a superblock
 
-### Recovery without a superblock: torn tail vs. corruption
+A separate superblock file would either cost a second serial `fdatasync` or lag
+behind the log. Instead, every batch piggybacks `checkpoint_block: u64` in its
+header:
 
-Without replicas, corrupt durable data cannot be repaired from elsewhere, so
-recovery must separate an uncommitted torn tail from corruption inside the
-durable range — while keeping normal commits to a single `fdatasync`:
+1. Calling `wal.checkpoint(lsn)` updates `requested_checkpoint` in memory.
+2. Each sealed batch stamps `requested_checkpoint >> 12` into its Batch Header;
+   when that batch's `fdatasync` finishes, `durable_checkpoint` advances to match.
+3. Ring space is reclaimed only below `durable_checkpoint`, keeping
+   `2 * MAX_BATCH_BLOCKS` of slack in `RING_BLOCKS`:
+   - One `MAX_BATCH_BLOCKS` window guarantees that even if `checkpoint(lsn)` was
+     taken mid-batch, block `0` of that batch is never overwritten while later
+     records in the same batch remain live.
+   - One `MAX_BATCH_BLOCKS` window guarantees that even when `append` reports
+     `RingFull`, there is still room to flush one batch (or checkpoint marker)
+     that persists a newly advanced `durable_checkpoint` before overwriting any
+     live slot.
 
-1. **Locate the active epoch.** Read block `0` (`SegmentHeader`) of all
-   `SEGMENTS_MAX` slots (a few dozen 4 KiB reads). The highest valid `epoch`
-   identifies the tip (if that slot already ends in a valid `Seal` frame from a
-   crash mid-rotation, recovery finishes writing `SegmentHeader(epoch + 1)` into
-   the next slot, even if block `0` of that next slot tore during the crash).
-2. **Verify all sealed live segments (`oldest_live_epoch <= e < active_epoch`).**
-   Every block and hash link across sealed live segments must verify into the
-   next segment's `SegmentHeader`. Any error here is durable data loss:
-   recovery stops and refuses to start.
-3. **Scan the entire active segment to its last block.** Recovery does *not*
-   stop at the first bad byte; it classifies every 4 KiB block using its
-   16-byte header (`Valid(active_epoch)`, `Stale(< active_epoch)` / `Zero`, or
-   `Corrupt`). Valid `active_epoch` frames must form a contiguous prefix
-   `1..W`, followed only by `Stale` or `Zero` blocks — with at most **one**
-   incomplete or corrupt frame at `W + 1` (an in-flight batch torn by power
-   loss, which is truncated). If *any* valid `active_epoch` block appears
-   *after* a corrupt or stale gap beyond `W + 1`, a previously written block
-   was damaged: recovery stops and reports corruption.
-4. **Verify the final batch against the front (`hello(last_acked)`).** The one
-   case indistinguishable on a single disk with one `fdatasync` — silent
-   bit-rot in the very last durable batch `W` when no batch `W + 1` was ever
-   written — is caught as soon as the front reconnects and announces
-   `last_acked > durable`.
+Why gate overwrites on `durable_checkpoint` rather than `requested_checkpoint`?
+If power cuts mid-write while overwriting an old slot `b`, recovery reads the
+previous tip batch `W`. Having `W.checkpoint_block > b` already durable ensures
+recovery never mistakes the half-overwritten slot `b` for live data.
 
-## Rotation and archiving
+## Framing
 
-The ring holds `SEGMENTS_MAX * SEGMENT_SIZE` bytes. That is the hot disk
-retention, not the history: each lap overwrites the oldest segment. History
-survives only if it is copied out before that happens.
-
-### Rotation
-
-At first start, `famlog` creates `SEGMENTS_MAX` segment files and zero-fills
-them. After that, no file is ever created, resized or deleted.
+Hardware tears and corrupts at sector / 4 KiB block granularity, while the WAL
+flushes multi-block batches (`1..=MAX_BATCH_BLOCKS`) containing variable-length
+records. Framing matches those two boundaries:
 
 ```text
- slot:   0        1        2        3        4
-       [sealed] [sealed] [active] [ready ] [ready ]
-        oldest            ^ appends   zero-filled or released
+Block 0 of a batch (4096 bytes):
+┌──────────────────────────┬────────────────────────┬───────────────────────┬─────────┐
+│ Physical Block Hdr (16B) │   Batch Header (24B)   │ Packed Records ...    │ 0-pad   │
+└──────────────────────────┴────────────────────────┴───────────────────────┴─────────┘
+ bytes 0..16                bytes 16..40             bytes 40..              ..4096
+
+Blocks 1..K of the same multi-block batch (4096 bytes):
+┌──────────────────────────┬────────────────────────────────────────────────┬─────────┐
+│ Physical Block Hdr (16B) │ Continuation of Packed Records (no Batch Hdr)  │ 0-pad   │
+└──────────────────────────┴────────────────────────────────────────────────┴─────────┘
+ bytes 0..16                bytes 16..                                       ..4096
 ```
 
-1. **Append.** 4 KiB-aligned `Batch` frames go into the active slot (`epoch`),
-   keeping 1 block reserved at the end for `Seal`.
-2. **Seal.** When the next batch does not fit, write a single 4 KiB `Seal`
-   frame (leaving any remaining trailing blocks untouched) and `fdatasync`.
-   The slot now holds a closed, self-verifying range `[first, last]`.
-3. **Advance.** Write `SegmentHeader(epoch + 1)` into block `0` of the next
-   slot — which must be `ready` — and `fdatasync`. That slot is now active.
-4. **Release.** The oldest sealed slot (`oldest_live_epoch`) becomes `ready`
-   once the archive gate below allows it. Its old bytes stay on disk until the
-   new lap overwrites them; `epoch` stamps and the hash chain make them
-   harmless. Both `archived` and `oldest_live_epoch` piggyback on subsequent
-   frames.
+- **Physical Block Header (`16 bytes`, at `0..16` of every 4 KiB block):**
+  - `crc32c: u32` (`0..4`): checksum over bytes `4..4096`. Catches torn writes
+    and silent bit-rot.
+  - `block_num: u64` (`4..12`): monotonic logical block index. Identifies the
+    lap (`block_num / RING_BLOCKS`) so stale blocks from the previous lap —
+    whose CRCs are still valid — are detected on dropped writes, and guarded
+    against misdirected writes (`block_num % RING_BLOCKS == slot`).
+  - `batch_idx: u16` (`12..14`): index of this block within its batch
+    (`0..batch_blocks`). Lets binary search or recovery step back directly to
+    block `0` of the batch.
+  - `batch_blocks: u16` (`14..16`): total blocks in this batch
+    (`1..=MAX_BATCH_BLOCKS`), or `0` on an untouched zero-filled block from
+    `format`.
+- **Batch Header (`24 bytes`, at `16..40` of block `0` only):**
+  - `checkpoint_block: u64` (`16..24`): piggybacked live-floor block.
+  - `prev_batch_hash: u64` (`24..32`): hash of the previous batch, chaining all
+    live batches end to end.
+  - `record_count: u32` (`32..36`): number of records in this batch.
+  - `payload_bytes: u32` (`36..40`): exact byte length of packed records across
+    the batch before trailing zero-padding.
+- **Records:** packed `[len: u32, payload: [u8; len]]` entries across the batch's
+  usable payload area, allowing a single record to span multiple 4 KiB blocks up
+  to one full batch.
 
-**When no slot is `ready`, the ring is full**, and incoming appends receive an
-immediate `Reject::RingFull` at the edge.
+## Crash recovery and fault handling
 
-**A consumer fetching older than `oldest_live_epoch`** gets `TooOld` with the
-ring's oldest live sequence number so it can switch to the archive. Slow
-consumers never hold a slot.
+### Runtime IO errors
 
-### Archiving
+On `EIO` from `write` or `fdatasync`, the WAL **never retries `fdatasync`** and
+never advances `durable_lsn`. A failed sync leaves covered writes in an unknown
+state (possibly readable from volatile cache while lost on power cut, and a
+second `fdatasync` can report `0` without persisting them). The writer enters
+`Halted`, and the host process must stop and recover.
 
-A third watermark joins `received` and `durable`:
+### Recovery
 
-- **`archived`**: the last sequence number copied out of the ring. In required
-  mode, a slot is released only when its `last <= archived`.
+Startup recovery takes an optional `db_checkpoint: Option<Lsn>` from the host
+database's own durable snapshot metadata and runs in four steps:
 
-The archiver pulls raw 4 KiB frames with the **same stateless `fetch`** as any
-other consumer — served zero-copy out of `HOT_BLOCKS` in `BufferPool` while it
-keeps up, so archiving stays off the disk read path and outside the WAL's IO
-budget. Its only special call is `advance_archived(up_to = X)`, updating the
-log's `archived` watermark (`archived < X <= durable`). If `famlog` crashes
-while idle before a later frame piggybacks the latest `archived` value to disk,
-recovery restores a slightly older (conservative) watermark, and the archiver
-re-sends `advance_archived(X)` on reconnect.
-
-**The archive format is the raw frames themselves**, byte for byte from block
-`0` (`SegmentHeader`) through the `Seal` block (omitting unused trailing blocks
-in the slot), named by sequence range, e.g.
-`000000001000000-000000001999999.seg`. Because every block carries its header
-and CRC and every frame links the hash chain, an archived file verifies on its
-own years later with no separate export format to trust.
-
-What happens when the archiver falls behind is chosen at startup:
-
-| Mode | When the archiver lags | Good for |
-| --- | --- | --- |
-| **Required** (default) | The ring fills and appends get `Reject::RingFull`. History is never lost. | Audit, regulated journals, trading |
-| **Best effort** | Oldest slots are released anyway (`oldest_live_epoch` advances). The archive records the gap. | Telemetry, where history is nice to have |
-
-**No reflink copies** (`FICLONE`, `cp --reflink` on XFS or btrfs). They are
-instant, but the ring file then shares extents with the archive. The next lap's
-overwrite triggers copy-on-write: new allocations, and journal commits on
-`fdatasync`. That brings back the exact latency spike recycled segments exist
-to avoid. Archives are real copies.
-
-### Replay
-
-Archived segments are datasets:
-
-- **Replay server.** `famlog` started read-only on an archive directory serves
-  `fetch(from = seq, ...)` over the same stateless pull protocol. A consumer
-  cannot tell live from replay. File names give the range, so seeking means
-  opening the right file and using a sparse block index.
-- **Replay at the original pace.** Each record carries a timestamp supplied by
-  the front, such as the sequencer's. The log stores it as an opaque `u64` and
-  never interprets it; the log itself never reads the wall clock.
-- **Production traffic in the simulator.** A recorded stream can drive the
-  simulator's producers: real workloads, simulated faults.
-- **Analytics.** Converting to Parquet or a dataframe is a separate tool that
-  reads archived segments.
-
-### Format and engine decisions this fixes now
-
-- `Buf` (exclusive mutable) -> `FrozenBuf` (refcounted immutable) in
-  `BufferPool`, backing `io.write`, `io.send` and `HOT_BLOCKS` with zero copies.
-- `O_DIRECT` + `fdatasync` (`IORING_FSYNC_DATASYNC`) on whole 4 KiB-padded
-  batches, never rewriting a partially filled durable block.
-- 16-byte physical header on every 4 KiB block (`epoch`, kind, block index/count,
-  CRC), plus hash-chained `SegmentHeader`, `Batch` (with front's timestamp and
-  piggybacked `archived` / `oldest_live_epoch`) and 1-block `Seal` frames — no
-  superblock.
-- Fixed in-memory checksum ring for `N < next` duplicate checks, and
-  `hello(last_acked)` from the front to guard the tail across crashes.
+1. **Find the tip in `O(log RING_BLOCKS)` reads.** Read slot `0`. Every block
+   written in the current lap satisfies `slot[s].block_num == slot[0].block_num + s`;
+   beyond the wrap boundary, slots are either `Empty` (`batch_blocks == 0` on
+   lap 0) or exactly `RING_BLOCKS` lower (previous lap). Binary search locates
+   the boundary in ~20 reads even on a multi-gigabyte ring.
+2. **Separate a torn tail from mid-WAL corruption.** Because at most one batch
+   flushes at a time, at most **one** incomplete, corrupt, or unlinked batch
+   `W + 1` may appear at the tip (up to `MAX_BATCH_BLOCKS` blocks torn by power
+   loss), which is truncated.
+3. **Verify and replay the live window.** Let `W` be the last complete batch. If
+   `db_checkpoint` exceeds `W`'s end `Lsn`, recovery halts with `DataLoss`.
+   Otherwise, starting from `floor = max(db_checkpoint_block, W.checkpoint_block)`
+   (stepping back by `batch_idx` to the enclosing batch's block `0`), recovery
+   walks forward to `W`, verifying every block's `crc32c`, `block_num`,
+   `(batch_idx, batch_blocks)`, and `prev_batch_hash`, and replays every record
+   with `lsn > checkpoint_lsn`. Any bad CRC, stale lap, or broken hash link
+   inside `[floor ..= W]` is durable corruption: recovery halts and refuses to
+   start.
+4. **Settle the tip.** Before returning a live `Wal`, recovery **rewrites batch
+   `W` with the exact same bytes and calls `fdatasync`**. If the previous
+   process died (`kill`) after a failed `fdatasync`, `W` could still sit in
+   volatile cache — readable during step 3, yet lost on a later power cut if
+   recovery merely called `fdatasync` without rewriting. *(This startup settle
+   is the one deliberate exception to never rewriting a durable block.)*
 
 ## Testing: deterministic simulation
 
-The `Io` trait has two backends: io_uring, and `SimIo`, a simulated disk and
-network driven by one seed. The seed decides completion order, latency, faults
-and logical ticks, so a failing run is reproduced exactly by rerunning its seed.
+The `Io` trait has two backends: `IoUringEngine` and `SimIo`, a deterministic
+simulated disk driven by one PRNG seed. Re-running a failing seed reproduces the
+exact completion order, latencies, short transfers, errors, and crashes.
 
-`SimIo` reuses the real `BufferPool` and `CompletionArena`; only the kernel is
-fake. A shared model-based test runs against both backends, to check that the
-simulator behaves like the real thing.
+`SimIo` models the traps that hide WAL bugs on real hardware:
 
-The simulator injects two classes of faults, and checks a different property
-for each:
+- **`visible` vs. `durable` disk images + numbered `dirty` writes.** Reads see
+  `visible` (volatile drive cache); only `fdatasync` commits to `durable`.
+- **Submission-bounded `fdatasync` coverage.** An `fdatasync` only guarantees
+  writes that **completed before `fdatasync` was submitted** — writes still in
+  flight at submission time stay dirty even if they finish before `fdatasync`
+  returns.
+- **Harsh `fdatasync` failure.** An injected `EIO` randomly drops, sector-tears,
+  or persists the writes covered by that `fdatasync` and forgets them from
+  `dirty`, while `visible` still serves them — so a buggy WAL that retries
+  `fdatasync` sees `0` and loses data on the next power cut.
+- **`crash()` (power loss) vs. `kill()` (process death).** `crash()` randomly
+  drops, tears (at 512 B sectors), or persists unsettled writes and resets
+  `visible = durable`. `kill()` drops volatile process handles while keeping
+  `visible`, `durable`, and `dirty` divergence alive across recovery.
+- **`O_DIRECT` alignment checks.** Unaligned offsets and lengths fail with
+  `EINVAL` in simulation just as they do on `io_uring`.
 
-- **Faults the log must survive**: lost unsynced writes, out-of-order block
-  landings before `fdatasync`, torn tail writes, short reads and writes, `EIO`,
-  dropped connections, crashes at any tick (including mid-rotation). After
-  recovery, every acknowledged record is there, at its sequence number, and
-  nothing else is.
-- **Faults it cannot survive**: a corrupted block inside a sealed live segment
-  or before a later valid block in the active segment (or tail loss detected by
-  `hello(last_acked)`). Recovery must notice, and refuse to start. It must
-  never serve wrong data.
+Property-based tests use Hegel (`hegeltest`) to check two properties across
+random seeds:
 
-Rotation adds two properties: in required mode, the archive is a contiguous,
-verifiable hash chain with no gaps, and no slot is ever overwritten before its
-`last <= archived`.
-
-Property-based tests use Hegel (the `hegeltest` crate).
+- **Faults the WAL must survive** (reordered completions, clogs, short reads and
+  writes, `EIO` followed by restart, `kill()` and `crash()` at any step): every
+  record with `lsn <= acked_durable_lsn` is recovered intact and in order, and
+  no corrupt tail record is exposed.
+- **Faults the WAL cannot survive** (bit-rot or lost blocks inside the live
+  uncheckpointed range, or tip below `db_checkpoint`): recovery must detect the
+  damage and halt rather than silently truncating or serving bad data.
 
 ## Roadmap
 
-1. `SimIo` for files, `Buf` -> `FrozenBuf` in `BufferPool`, and `O_DIRECT` +
-   `fdatasync`, with the model-based test running on both backends.
-2. Segments: the fixed ring, zero-fill ahead of the writer, 16-byte block
-   headers, `SegmentHeader` / `Batch` / `Seal` frames, and superblock-free
-   recovery in both backends and the simulator's crash model.
-3. Ticks: a logical clock in the `Io` trait, needed for the group-commit
-   deadline, pull `wait_ticks`, and stalled-`send` timeouts.
-4. The log: 4 KiB-aligned group commit, `HOT_BLOCKS` zero-copy tail ring,
-   in-memory dedup ring, tested with in-process front and pull consumers.
-5. Network ops in the trait and the simulator, then the wire protocol (`hello`,
-   2-batch front window + explicit `Reject`, stateless pull `fetch`).
-6. The archiver (`fetch` + `advance_archived`) and read-only replay.
-
-The network comes last because the log's correctness does not depend on it,
-and the hardest bugs, the durability ones, live in steps 2 and 4.
+1. Finish `SimIo` (`visible` / `durable` / `dirty` model, `kill()`, `O_DIRECT`
+   alignment checks) and switch `Io` to `fdatasync` (`IORING_FSYNC_DATASYNC`) +
+   multi-block owned `AlignedBuf`, verified by the shared model test on both
+   backends.
+2. Framing: 16-byte block headers, 24-byte batch headers, CRC32C, hash chaining,
+   and `format` for `wal.ring`.
+3. `WalWriter`: ping-pong `staging` / `flushing` buffers, work-conserving group
+   commit, `Lsn` assignment, `checkpoint` reclamation, and `Halted` handling.
+4. `WalRecovery`: `O(log N)` tip binary search, torn-tail truncation vs.
+   mid-ring corruption detection, record replay, and tip rewrite + `fdatasync`.
+5. End-to-end deterministic simulation harness running random append / flush /
+   checkpoint / `kill` / `crash` / bit-rot schedules under Hegel.
 
 ## Status
 
-- [x] Buffer pool
 - [x] Completion arena and handles
-- [x] io_uring backend: read, write, fsync, open, close
-- [ ] Simulated IO backend (DST)
-- [ ] Frozen buffers (`Buf` -> `FrozenBuf`), `O_DIRECT` and `fdatasync`
-- [ ] Segment ring, zero-fill, self-describing 4 KiB frames
-- [ ] Ticks
-- [ ] Log with group commit, hot tail ring, dedup and recovery
-- [ ] Network ops and pull/window protocol
-- [ ] Archiver and replay
+- [x] `io_uring` backend (`O_DIRECT`, read, write, fsync, open, close)
+- [ ] `SimIo` (`visible`/`durable` split, `kill()`, `O_DIRECT` checks)
+- [ ] Multi-block `AlignedBuf` and `fdatasync` (`IORING_FSYNC_DATASYNC`)
+- [ ] Block/batch framing and `format`
+- [ ] `WalWriter` (group commit and checkpoint reclamation)
+- [ ] `WalRecovery` (`O(log N)` tip search, verification, tip settle)
+- [ ] Full crash/fault simulation suite
 
 ## Layout
 
 ```text
 src/
   lib.rs
-  main.rs
+  prng.rs           deterministic PRNG and ratios for simulation
   io/
     mod.rs          the Io trait and FileId
-    buf.rs          buffer pool, Buf and FrozenBuf handles
-    completion.rs   completion arena, slots and operations
+    buf.rs          4 KiB-aligned owned DMA buffers
+    completion.rs   completion arena, slots, and operations
     uring.rs        io_uring backend
     sim.rs          deterministic simulated IO backend
   wal/
-    mod.rs          the log writer
+    mod.rs          WalWriter, WalRecovery, Lsn, and framing
 ```
-
-This will grow as the pieces above land.
 
 ## Requirements
 
-- Linux with io_uring support
-- A recent Rust toolchain (the crate uses the 2024 edition)
+- Linux with `io_uring` support and a filesystem supporting `O_DIRECT`
+- A recent Rust toolchain (edition 2024)
 
 ```sh
 cargo build
@@ -440,8 +345,12 @@ cargo test
 ## Background reading
 
 - TigerBeetle. [*Tiger Style*](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md),
-  for static allocation and putting a limit on everything.
+  for static allocation and putting a limit on everything, and TigerBeetle's
+  circular `wal.zig`.
 - Phil Eaton. [*A Database Without Dynamic Memory Allocation*](https://tigerbeetle.com/blog/2022-10-12-a-database-without-dynamic-memory/),
   TigerBeetle blog, 2022.
-- Peter Mbanugo. [*Why queues don't fix overload, and what to do instead*](https://pmbanugo.me/blog/why-queues-dont-fix-overload-and-what-to-do-instead).
+- Badrish Chandramouli et al. [*FASTER: A Concurrent Key-Value Store with In-Place Updates*](https://www.microsoft.com/en-us/research/uploads/prod/2018/03/faster-sigmod18.pdf),
+  SIGMOD 2018 (`FasterLog` logical address and checkpoint model).
+- C. Mohan et al. *ARIES: A Transaction Recovery Method Supporting Fine-Granularity Locking and Partial Rollbacks Using Write-Ahead Logging*,
+  ACM TODS, 1992 (LSNs and checkpoint-bounded recovery).
 - Jens Axboe. *Efficient IO with io_uring*.
