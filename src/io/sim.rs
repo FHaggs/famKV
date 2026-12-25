@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use super::buf::BLOCK_SIZE;
 
@@ -101,33 +102,59 @@ impl FaultConfig {
     }
 }
 
-pub struct SimIo {
+struct SimIoInner {
     pool: BufferPool,
     arena: CompletionArena,
     in_flight_handles: BTreeSet<u32>,
     open_fds: BTreeMap<FileId, usize>,
     disk: SimDisk,
+    tick: u64,
+    fault_config: FaultConfig,
+    prng: Prng,
+    next_fd: i32,
+}
+
+impl SimIoInner {
+    fn alloc_fd(&mut self, file_idx: usize) -> FileId {
+        let fd = FileId(self.next_fd);
+        self.next_fd += 1;
+        self.open_fds.insert(fd, file_idx);
+        fd
+    }
+
+    fn has_in_flight_ops(&self, _fd: FileId) -> bool {
+        todo!()
+    }
+}
+
+pub struct SimIo {
+    inner: RefCell<SimIoInner>,
 }
 
 /// The disk. Outlives a crash; everything else does not.
 pub struct SimDisk {
     files: Vec<SimFile>,
-} // FileId = index into files
+}
 
-const SECTOR_SIZE: usize = 512;
-const SECTORS_PER_BLOCK: usize = BLOCK_SIZE / SECTOR_SIZE;
+impl SimDisk {
+    pub fn new() -> Self {
+        Self { files: Vec::new() }
+    }
 
-type BlockBytes = [u8; BLOCK_SIZE];
+    /// Pre-creates a fixed-size zeroed file on disk.
+    pub fn create_file(&mut self, path: &str, n_blocks: usize) {
+        assert!(self.find_file(path).is_none(), "file already exists: {path}");
+        self.files.push(SimFile::new(path.to_string(), n_blocks));
+    }
 
-enum DiskBlock {
-    // On non-volatile flash. Guaranteed to survive power loss as-is.
-    Clean(BlockBytes),
-    // Modified since the last `fsync`.
-    Dirty {
-        /// What was on flash at the last `fsync`.
-        media: BlockBytes,
-        /// What sits in the drive's volatile RAM cache (`read` sees this).
-        volatile: BlockBytes,    
+    fn find_file(&self, path: &str) -> Option<usize> {
+        self.files.iter().position(|f| f.path == path)
+    }
+}
+
+impl Default for SimDisk {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -136,22 +163,61 @@ struct SimFile {
     blocks: Vec<DiskBlock>,
 }
 
+impl SimFile {
+    fn new(path: String, n_blocks: usize) -> Self {
+        Self {
+            path,
+            blocks: vec![DiskBlock::Clean([0; BLOCK_SIZE]); n_blocks],
+        }
+    }
+}
+
+const SECTOR_SIZE: usize = 512;
+const SECTORS_PER_BLOCK: usize = BLOCK_SIZE / SECTOR_SIZE;
+
+type BlockBytes = [u8; BLOCK_SIZE];
+
+#[derive(Clone)]
+enum DiskBlock {
+    // On non-volatile flash. Guaranteed to survive power loss as-is.
+    Clean(BlockBytes),
+    // Modified since the last `fsync`.
+    Dirty {
+        /// What was on flash at the last `fsync`.
+        media: BlockBytes,
+        /// What sits in the drive's volatile RAM cache (`read` sees this).
+        volatile: BlockBytes,
+    },
+}
+
 impl Io for SimIo {
     fn open(&self, path: &str) -> std::io::Result<FileId> {
-        todo!()
+        let mut inner = self.inner.borrow_mut();
+        let file_idx = inner
+            .disk
+            .find_file(path)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        Ok(inner.alloc_fd(file_idx))
     }
 
     fn close(&self, fd: FileId) -> std::io::Result<()> {
-        // Lets assert a closed file does not have in-flight ops
-        todo!()
+        let mut inner = self.inner.borrow_mut();
+        assert!(
+            !inner.has_in_flight_ops(fd),
+            "closed {fd:?} while operations are still in flight"
+        );
+        match inner.open_fds.remove(&fd) {
+            Some(_) => Ok(()),
+            None => Err(std::io::Error::from_raw_os_error(libc::EBADF)),
+        }
     }
 
     fn acquire(&mut self) -> Option<Buf> {
-        todo!()
+        self.inner.get_mut().pool.acquire()
     }
 
     fn release(&mut self, buf: Buf) {
-        todo!()
+        self.inner.get_mut().pool.release(buf);
     }
 
     fn read(&mut self, fd: FileId, offset: u64, buf: Buf) -> Result<super::CompletionHandle, Buf> {

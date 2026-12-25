@@ -15,7 +15,7 @@ pub(crate) use completion::{CompletionArena, Op};
 /// implementation. Nothing closes the file on drop.
 ///
 /// `Copy` on purpose: several operations may target the same file at once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FileId(RawFd);
 
 pub trait Io {
