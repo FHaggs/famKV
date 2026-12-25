@@ -1,11 +1,10 @@
+use super::buf::BLOCK_SIZE;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use super::buf::BLOCK_SIZE;
 
 // Simulated deterministic IO for the simulator
 use super::{Buf, BufferPool, CompletionArena, FileId, Io, Op};
 use crate::prng::{Prng, Ratio};
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FaultConfig {
@@ -55,7 +54,7 @@ impl FaultConfig {
             ..Self::none()
         }
     }
-    
+
     /// Swarm-testing fault profile drawn from `prng`.
     ///
     /// Different seeds turn different fault classes on or off so runs explore
@@ -68,7 +67,7 @@ impl FaultConfig {
                 Ratio::ZERO
             }
         };
-        
+
         let clogs_on = prng.chance(Ratio::new(1, 2));
         let (clog_prob, clog_duration_min, clog_duration_max, clog_extra_ticks) = if clogs_on {
             let min = prng.range_inclusive(2, 10);
@@ -82,7 +81,7 @@ impl FaultConfig {
         } else {
             (Ratio::ZERO, 0, 0, 0)
         };
-        
+
         Self {
             read_latency_mean: prng.range_inclusive(1, 6),
             write_latency_mean: prng.range_inclusive(1, 8),
@@ -102,16 +101,24 @@ impl FaultConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct InFlight {
+    ready_at_tick: u64,
+    tie_breaker: u64,
+    slot_idx: u32,
+}
+
 struct SimIoInner {
     pool: BufferPool,
     arena: CompletionArena,
-    in_flight_handles: BTreeSet<u32>,
+    in_flight_handles: BTreeSet<InFlight>, // idx of handles
     open_fds: BTreeMap<FileId, usize>,
     disk: SimDisk,
     tick: u64,
     fault_config: FaultConfig,
     prng: Prng,
     next_fd: i32,
+    clog_until: u64,
 }
 
 impl SimIoInner {
@@ -123,6 +130,31 @@ impl SimIoInner {
     }
 
     fn has_in_flight_ops(&self, _fd: FileId) -> bool {
+        todo!()
+    }
+
+    fn submit(&mut self, op: Op, mean_latency: u64) -> Result<super::CompletionHandle, Op> {
+        let handle = self.arena.alloc(op)?;
+        let base = self.prng.geometric(mean_latency).max(1);
+
+        let extra = if self.tick < self.clog_until {
+            self.fault_config.clog_extra_ticks
+        } else {
+            0
+        };
+
+        let tie_breaker = self.prng.next_u64();
+        self.in_flight_handles.insert(InFlight {
+            ready_at_tick: self.tick + base + extra,
+            tie_breaker,
+            slot_idx: handle.idx(),
+        });
+        Ok(handle)
+    }
+
+    // Take the in-flight operations and advance the simulation by one tick
+    // This acts like the kernel
+    fn advance(&mut self) {
         todo!()
     }
 }
@@ -143,7 +175,10 @@ impl SimDisk {
 
     /// Pre-creates a fixed-size zeroed file on disk.
     pub fn create_file(&mut self, path: &str, n_blocks: usize) {
-        assert!(self.find_file(path).is_none(), "file already exists: {path}");
+        assert!(
+            self.find_file(path).is_none(),
+            "file already exists: {path}"
+        );
         self.files.push(SimFile::new(path.to_string(), n_blocks));
     }
 
@@ -221,22 +256,43 @@ impl Io for SimIo {
     }
 
     fn read(&mut self, fd: FileId, offset: u64, buf: Buf) -> Result<super::CompletionHandle, Buf> {
-        todo!()
+        let op = Op::Read { fd, offset, buf };
+        let inner = self.inner.get_mut();
+        let mean = inner.fault_config.read_latency_mean;
+        match inner.submit(op, mean) {
+            Ok(handle) => Ok(handle),
+            Err(Op::Read { buf, .. }) => Err(buf),
+            _ => unreachable!("submit returned Err with non-read op"),
+        }
     }
 
     fn write(&mut self, fd: FileId, offset: u64, buf: Buf) -> Result<super::CompletionHandle, Buf> {
-        todo!()
+        let op = Op::Write { fd, offset, buf };
+        let inner = self.inner.get_mut();
+        let mean = inner.fault_config.write_latency_mean;
+        match inner.submit(op, mean) {
+            Ok(handle) => Ok(handle),
+            Err(Op::Write { buf, .. }) => Err(buf),
+            _ => unreachable!("submit returned Err with non-write op"),
+        }
     }
 
     fn fsync(&mut self, fd: FileId) -> Option<super::CompletionHandle> {
-        todo!()
+        let op = Op::Fsync { fd };
+        let inner = self.inner.get_mut();
+        let mean = inner.fault_config.fsync_latency_mean;
+        match inner.submit(op, mean) {
+            Ok(handle) => Some(handle),
+            Err(Op::Fsync { .. }) => None,
+            _ => unreachable!("submit returned Err with non-fsync op"),
+        }
     }
 
     fn try_take(
         &mut self,
         h: super::CompletionHandle,
     ) -> Result<super::Output, super::CompletionHandle> {
-        todo!()
+        self.inner.borrow_mut().arena.try_take(h)
     }
 
     fn step(&mut self) -> std::io::Result<()> {
