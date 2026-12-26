@@ -45,6 +45,13 @@ impl Op {
             Op::Fsync { .. } => None,
         }
     }
+    pub(crate) fn fd(&self) -> FileId {
+        match self {
+            Op::Read { fd, ..} => *fd,
+            Op::Write { fd, .. } => *fd,
+            Op::Fsync { fd } => *fd,
+        }
+    }
 }
 
 /// What the owner gets back from a finished operation.
@@ -69,7 +76,7 @@ impl Output {
 }
 
 #[derive(Debug)]
-enum Slot {
+pub(crate) enum Slot {
     /// Unused. `next` links the free slots into an intrusive list.
     Free { next: Option<u32> },
     /// Has owner; the kernel may be using the buffer.
@@ -185,6 +192,10 @@ impl CompletionArena {
                 other
             ),
         }
+    }
+    // This is used for simulation only
+    pub(crate) fn get_slot(&self, idx: u32) -> &Slot {
+        &self.slots[idx as usize]
     }
 }
 
