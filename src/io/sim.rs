@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 // Simulated deterministic IO for the simulator
+use super::completion::Slot;
 use super::{Buf, BufferPool, CompletionArena, FileId, Io, Op};
 use crate::prng::{Prng, Ratio};
 
@@ -112,7 +113,7 @@ struct SimIoInner {
     pool: BufferPool,
     arena: CompletionArena,
     in_flight_handles: BTreeSet<InFlight>, // idx of handles
-    open_fds: BTreeMap<FileId, usize>,
+    open_fds: BTreeMap<FileId, usize>,     // FileId -> disk file index
     disk: SimDisk,
     tick: u64,
     fault_config: FaultConfig,
@@ -129,23 +130,36 @@ impl SimIoInner {
         fd
     }
 
-    fn has_in_flight_ops(&self, _fd: FileId) -> bool {
-        todo!()
+    fn has_in_flight_ops(&self, fd: FileId) -> bool {
+        for in_flight in &self.in_flight_handles {
+            match self.arena.get_slot(in_flight.slot_idx) {
+                Slot::Free { .. } => unreachable!("in-flight handle points to free slot"),
+                Slot::Done { ..} => unreachable!("in-flight handle points to done slot"),
+                Slot::Pending(op)  | Slot::Abandoned(op) => {
+                    if op.fd() == fd {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn submit(&mut self, op: Op, mean_latency: u64) -> Result<super::CompletionHandle, Op> {
         let handle = self.arena.alloc(op)?;
         let base = self.prng.geometric(mean_latency).max(1);
 
-        let extra = if self.tick < self.clog_until {
-            self.fault_config.clog_extra_ticks
-        } else {
-            0
-        };
+
+        // Lets handle clogs in advance to model it more realistically
+        // let extra = if self.tick < self.clog_until {
+        //     self.fault_config.clog_extra_ticks
+        // } else {
+        //     0
+        // };
 
         let tie_breaker = self.prng.next_u64();
         self.in_flight_handles.insert(InFlight {
-            ready_at_tick: self.tick + base + extra,
+            ready_at_tick: self.tick + base,
             tie_breaker,
             slot_idx: handle.idx(),
         });
@@ -292,7 +306,7 @@ impl Io for SimIo {
         &mut self,
         h: super::CompletionHandle,
     ) -> Result<super::Output, super::CompletionHandle> {
-        self.inner.borrow_mut().arena.try_take(h)
+        self.inner.get_mut().arena.try_take(h)
     }
 
     fn step(&mut self) -> std::io::Result<()> {
