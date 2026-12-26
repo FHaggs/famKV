@@ -134,8 +134,8 @@ impl SimIoInner {
         for in_flight in &self.in_flight_handles {
             match self.arena.get_slot(in_flight.slot_idx) {
                 Slot::Free { .. } => unreachable!("in-flight handle points to free slot"),
-                Slot::Done { ..} => unreachable!("in-flight handle points to done slot"),
-                Slot::Pending(op)  | Slot::Abandoned(op) => {
+                Slot::Done { .. } => unreachable!("in-flight handle points to done slot"),
+                Slot::Pending(op) | Slot::Abandoned(op) => {
                     if op.fd() == fd {
                         return true;
                     }
@@ -145,17 +145,13 @@ impl SimIoInner {
         false
     }
 
+    fn exec_slot(&mut self, slot_idx: u32) -> i32 {
+        todo!()
+    }
+
     fn submit(&mut self, op: Op, mean_latency: u64) -> Result<super::CompletionHandle, Op> {
         let handle = self.arena.alloc(op)?;
         let base = self.prng.geometric(mean_latency).max(1);
-
-
-        // Lets handle clogs in advance to model it more realistically
-        // let extra = if self.tick < self.clog_until {
-        //     self.fault_config.clog_extra_ticks
-        // } else {
-        //     0
-        // };
 
         let tie_breaker = self.prng.next_u64();
         self.in_flight_handles.insert(InFlight {
@@ -169,7 +165,34 @@ impl SimIoInner {
     // Take the in-flight operations and advance the simulation by one tick
     // This acts like the kernel
     fn advance(&mut self) {
-        todo!()
+        self.tick += 1;
+
+        // Checa clog antes do loop (se já estiver em clog, ou sortear um novo)
+        if self.tick < self.clog_until {
+            return;
+        }
+        if self.prng.chance(self.fault_config.clog_prob) {
+            let dur = self.prng.range_inclusive(
+                self.fault_config.clog_duration_min,
+                self.fault_config.clog_duration_max,
+            );
+            self.clog_until = self.tick + dur;
+            return;
+        }
+
+        while let Some(&entry) = self.in_flight_handles.first() {
+            if entry.ready_at_tick > self.tick {
+                break;
+            }
+            self.in_flight_handles.pop_first();
+
+            let result = self.exec_slot(entry.slot_idx);
+            if let Some(abandoned_op) = self.arena.complete(entry.slot_idx, result)
+                && let Some(buf) = abandoned_op.into_buf()
+            {
+                self.pool.release(buf);
+            }
+        }
     }
 }
 
